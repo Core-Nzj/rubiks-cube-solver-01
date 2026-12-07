@@ -37,6 +37,17 @@ export const N_U4E_G1 = 1680;
 export const N_MOVES18 = 18;
 export const N_MOVES10 = 10;
 
+export const N_UDSLICE_TWIST = N_SLICE * N_TWIST;
+export const N_UDSLICE_FLIP = N_SLICE * N_FLIP;
+export const N_MC_PERM = N_CPERM * N_MPERM;
+export const N_ME_PERM = N_EPERM * N_MPERM;
+export const N_CCOMB_EPERM = N_CCOMB * N_EPERM;
+export const N_TWIST_FLIP = N_TWIST * N_FLIP;
+
+// Feature flags for later-stage pruning tables (Stage 1.5 / Stage 2).
+export const ENABLE_CCOMB_EPERM = false;
+export const ENABLE_TWIST_FLIP = false;
+
 // Corner slots (Kociemba order): 0:URF, 1:UFL, 2:ULB, 3:UBR, 4:DFR, 5:DLF, 6:DBL, 7:DRB
 // Each slot lists its 3 facelet indices in clockwise order starting from the U/D facelet.
 const CORNER_FACELETS = new Uint8Array([
@@ -877,15 +888,257 @@ function ensureMoveTables(): void {
   }
 }
 
+// --- Pruning tables (hybrid forward BFS + backward scan, dynamically generated at startup) ---
+
+export type MoveTable = Uint8Array | Uint16Array;
+
+export interface PairMoveTables {
+  readonly moveA: MoveTable;
+  readonly moveB: MoveTable;
+  readonly sizeB: number;
+}
+
+export interface PruningTableSet {
+  // Phase 1 pruning tables
+  udSliceTwist: Uint8Array;
+  udSliceFlip: Uint8Array;
+  twistFlip: Uint8Array | null;
+  // Phase 2 pruning tables
+  mcPerm: Uint8Array;
+  mePerm: Uint8Array;
+  cCombEPerm: Uint8Array | null;
+}
+
+// Stage 1 pruning tables (all Uint8Array, initialized to 255 before BFS).
+// Index layouts:
+// - udSliceTwistPrun: udSlice * 2187 + twist
+// - udSliceFlipPrun:  udSlice * 2048 + flip
+// - mcPermPrun:       cPerm * 24 + mPerm
+// - mePermPrun:       ePerm * 24 + mPerm  (chosen over mPerm * 40320 + ePerm for symmetry with mcPermPrun and fast generation)
+export const udSliceTwistPrun = new Uint8Array(N_UDSLICE_TWIST);
+export const udSliceFlipPrun = new Uint8Array(N_UDSLICE_FLIP);
+export const mcPermPrun = new Uint8Array(N_MC_PERM);
+export const mePermPrun = new Uint8Array(N_ME_PERM);
+
+// Stage 1.5 / Stage 2 optional pruning tables (allocated and built only when enabled via flags).
+// - cCombEPermPrun (Stage 1.5): cComb * 40320 + ePerm
+// - twistFlipPrun  (Stage 2):   twist * 2048 + flip
+export let cCombEPermPrun: Uint8Array | null = null;
+export let twistFlipPrun: Uint8Array | null = null;
+
+export const pruningTables: PruningTableSet = {
+  udSliceTwist: udSliceTwistPrun,
+  udSliceFlip: udSliceFlipPrun,
+  twistFlip: null,
+  mcPerm: mcPermPrun,
+  mePerm: mePermPrun,
+  cCombEPerm: null,
+};
+
+const udSliceTwistMoves: PairMoveTables = {
+  moveA: udSliceMove,
+  moveB: twistMove,
+  sizeB: N_TWIST,
+};
+const udSliceFlipMoves: PairMoveTables = {
+  moveA: udSliceMove,
+  moveB: flipMove,
+  sizeB: N_FLIP,
+};
+const mcPermMoves: PairMoveTables = {
+  moveA: cPermMove10,
+  moveB: mPermMove10,
+  sizeB: N_MPERM,
+};
+const mePermMoves: PairMoveTables = {
+  moveA: ePermMove10,
+  moveB: mPermMove10,
+  sizeB: N_MPERM,
+};
+const cCombEPermMoves: PairMoveTables = {
+  moveA: cCombMove10,
+  moveB: ePermMove10,
+  sizeB: N_EPERM,
+};
+const twistFlipMoves: PairMoveTables = {
+  moveA: twistMove,
+  moveB: flipMove,
+  sizeB: N_FLIP,
+};
+
+// Module-level shared BFS queue reused across pruning table builds and released after generation.
+let pruningBfsQueue: Int32Array | null = null;
+const bfsNextABase = new Int32Array(N_MOVES18);
+
+function ensurePruningQueue(minSize: number): Int32Array {
+  if (pruningBfsQueue === null || pruningBfsQueue.length < minSize) {
+    pruningBfsQueue = new Int32Array(minSize);
+  }
+  return pruningBfsQueue;
+}
+
+export function releasePruningQueue(): void {
+  pruningBfsQueue = null;
+}
+
+export function hasPruningQueue(): boolean {
+  return pruningBfsQueue !== null;
+}
+
+// Generic pruning table builder using the SPEC hybrid BFS algorithm:
+// - Forward BFS from index 0 while done < totalSize * 0.45
+// - Backward scan once done >= totalSize * 0.45 until all reachable states are filled
+export function generatePruningTable(
+  totalSize: number,
+  moves: PairMoveTables,
+  numMoves: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const { moveA, moveB, sizeB } = moves;
+  const sizeA = (totalSize / sizeB) | 0;
+  if (totalSize <= 0 || sizeB <= 0 || sizeA * sizeB !== totalSize) {
+    throw new Error('Invalid pruning table dimensions');
+  }
+
+  const prun = out ?? new Uint8Array(totalSize);
+  if (prun.length !== totalSize) {
+    throw new Error('Output pruning buffer length mismatch');
+  }
+
+  prun.fill(255);
+  prun[0] = 0;
+
+  const queue = ensurePruningQueue(totalSize);
+  queue[0] = 0;
+  let qHead = 0;
+  let qTail = 1;
+  let done = 1;
+  let depth = 0;
+  const forwardLimit = totalSize * 0.45;
+
+  // Phase A: Forward BFS while done < totalSize * 0.45
+  while (done < forwardLimit && qHead < qTail) {
+    const levelEnd = qTail;
+    const nextDepth = depth + 1;
+    while (qHead < levelEnd) {
+      const cur = queue[qHead++];
+      const a = (cur / sizeB) | 0;
+      const b = cur - a * sizeB;
+      const rowA = a * numMoves;
+      const rowB = b * numMoves;
+      for (let m = 0; m < numMoves; m++) {
+        const next = moveA[rowA + m] * sizeB + moveB[rowB + m];
+        if (prun[next] === 255) {
+          prun[next] = nextDepth;
+          queue[qTail++] = next;
+          done++;
+        }
+      }
+    }
+    depth = nextDepth;
+  }
+
+  // Phase B: Backward scan once done >= totalSize * 0.45
+  const nextABase = numMoves <= bfsNextABase.length ? bfsNextABase : new Int32Array(numMoves);
+  while (done < totalSize) {
+    const nextDepth = depth + 1;
+    const prevDone = done;
+    let cur = 0;
+    passLoop: for (let a = 0; a < sizeA; a++) {
+      let aReady = false;
+      for (let b = 0; b < sizeB; b++, cur++) {
+        if (prun[cur] !== 255) continue;
+        if (!aReady) {
+          const rowA = a * numMoves;
+          for (let m = 0; m < numMoves; m++) {
+            nextABase[m] = moveA[rowA + m] * sizeB;
+          }
+          aReady = true;
+        }
+        const rowB = b * numMoves;
+        for (let m = 0; m < numMoves; m++) {
+          if (prun[nextABase[m] + moveB[rowB + m]] === depth) {
+            prun[cur] = nextDepth;
+            done++;
+            if (done === totalSize) break passLoop;
+            break;
+          }
+        }
+      }
+    }
+    if (done === prevDone) break;
+    depth = nextDepth;
+  }
+
+  return prun;
+}
+
+function getMaxEnabledPrunSize(): number {
+  let maxSize = N_UDSLICE_TWIST;
+  if (N_UDSLICE_FLIP > maxSize) maxSize = N_UDSLICE_FLIP;
+  if (N_MC_PERM > maxSize) maxSize = N_MC_PERM;
+  if (N_ME_PERM > maxSize) maxSize = N_ME_PERM;
+  if (ENABLE_CCOMB_EPERM && N_CCOMB_EPERM > maxSize) maxSize = N_CCOMB_EPERM;
+  if (ENABLE_TWIST_FLIP && N_TWIST_FLIP > maxSize) maxSize = N_TWIST_FLIP;
+  return maxSize;
+}
+
+let pruningTablesReady = false;
+
+export function initPruningTables(): void {
+  ensureMoveTables();
+  ensurePruningQueue(getMaxEnabledPrunSize());
+  try {
+    generatePruningTable(N_UDSLICE_TWIST, udSliceTwistMoves, N_MOVES18, udSliceTwistPrun);
+    generatePruningTable(N_UDSLICE_FLIP, udSliceFlipMoves, N_MOVES18, udSliceFlipPrun);
+    generatePruningTable(N_MC_PERM, mcPermMoves, N_MOVES10, mcPermPrun);
+    generatePruningTable(N_ME_PERM, mePermMoves, N_MOVES10, mePermPrun);
+
+    if (ENABLE_CCOMB_EPERM) {
+      if (cCombEPermPrun === null) {
+        cCombEPermPrun = new Uint8Array(N_CCOMB_EPERM);
+      }
+      generatePruningTable(N_CCOMB_EPERM, cCombEPermMoves, N_MOVES10, cCombEPermPrun);
+      pruningTables.cCombEPerm = cCombEPermPrun;
+    } else {
+      cCombEPermPrun = null;
+      pruningTables.cCombEPerm = null;
+    }
+
+    if (ENABLE_TWIST_FLIP) {
+      if (twistFlipPrun === null) {
+        twistFlipPrun = new Uint8Array(N_TWIST_FLIP);
+      }
+      generatePruningTable(N_TWIST_FLIP, twistFlipMoves, N_MOVES18, twistFlipPrun);
+      pruningTables.twistFlip = twistFlipPrun;
+    } else {
+      twistFlipPrun = null;
+      pruningTables.twistFlip = null;
+    }
+
+    pruningTablesReady = true;
+  } finally {
+    releasePruningQueue();
+  }
+}
+
+function ensurePruningTables(): void {
+  if (!pruningTablesReady) {
+    initPruningTables();
+  }
+}
+
 ensureMoveTables();
+ensurePruningTables();
 
 function solveCubie(_state: CubieState): string {
-  // Coordinates and move tables step: search engine will be implemented in subsequent steps.
+  // Pruning tables step: search engine will be implemented in subsequent steps.
   return '';
 }
 
 export function runBatch(inputDir: string, outputDir: string): void {
   ensureMoveTables();
+  ensurePruningTables();
   const entries = readdirSync(inputDir).sort();
   for (let i = 0; i < entries.length; i++) {
     const id = entries[i];
