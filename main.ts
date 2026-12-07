@@ -1131,9 +1131,433 @@ function ensurePruningTables(): void {
 ensureMoveTables();
 ensurePruningTables();
 
-function solveCubie(_state: CubieState): string {
-  // Pruning tables step: search engine will be implemented in subsequent steps.
-  return '';
+// --- Phase 1 / Phase 2 IDA* search engine (single view; 6-view & 2-pass budget in next step) ---
+
+export const WORK_P1_NODE = 1;
+export const WORK_PROBE = 10;
+export const WORK_P2_NODE = 1;
+
+export const MAX_PHASE1_DEPTH = 12;
+export const MAX_TOTAL_LEN_VIEW0 = 24;
+export const DEFAULT_VIEW0_WORK_LIMIT = 500_000_000;
+
+const MAX_SEARCH_DEPTH = 32;
+const NO_FACE = 6;
+
+// Map 18-move index (0..17) and Phase 2 10-move index (0..9) to face index (0..5: U,R,F,D,L,B).
+export const MOVE18_FACE = new Uint8Array([
+  0, 0, 0,
+  1, 1, 1,
+  2, 2, 2,
+  3, 3, 3,
+  4, 4, 4,
+  5, 5, 5,
+]);
+export const PHASE2_MOVE_FACE = new Uint8Array([0, 0, 0, 1, 2, 3, 3, 3, 4, 5]);
+
+// Eight moves outside G1 allowed as the final Phase 1 move when depth1 >= 1 (SPEC fixed order):
+// R, R', F, F', L, L', B, B'.
+export const PHASE1_LAST_MOVES = new Uint8Array([3, 5, 6, 8, 12, 14, 15, 17]);
+
+function isMoveAllowedAfter(nextFace: number, lastFace: number, checkOppositeOrder: boolean): boolean {
+  if (lastFace === NO_FACE) return true;
+  if (nextFace === lastFace) return false;
+  if (checkOppositeOrder && lastFace === nextFace + 3) return false;
+  return true;
+}
+
+function buildAllowedMoveTable(
+  sourceMoves: Uint8Array,
+  faceLookup: Uint8Array,
+  checkOppositeOrder: boolean,
+): readonly Uint8Array[] {
+  const table: Uint8Array[] = new Array<Uint8Array>(7);
+  for (let lastFace = 0; lastFace <= NO_FACE; lastFace++) {
+    let count = 0;
+    for (let i = 0; i < sourceMoves.length; i++) {
+      if (isMoveAllowedAfter(faceLookup[sourceMoves[i]], lastFace, checkOppositeOrder)) {
+        count++;
+      }
+    }
+    const list = new Uint8Array(count);
+    let idx = 0;
+    for (let i = 0; i < sourceMoves.length; i++) {
+      const mv = sourceMoves[i];
+      if (isMoveAllowedAfter(faceLookup[mv], lastFace, checkOppositeOrder)) {
+        list[idx++] = mv;
+      }
+    }
+    table[lastFace] = list;
+  }
+  return table;
+}
+
+const ALL_MOVES18_INDICES = new Uint8Array([
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+]);
+const ALL_MOVES10_INDICES = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+// Precomputed normalized move lists indexed by lastFace (0..5) or NO_FACE (6).
+const P1_MOVES_BY_LAST_FACE: readonly Uint8Array[] = buildAllowedMoveTable(
+  ALL_MOVES18_INDICES,
+  MOVE18_FACE,
+  true,
+);
+const P1_LAST8_BY_LAST_FACE: readonly Uint8Array[] = buildAllowedMoveTable(
+  PHASE1_LAST_MOVES,
+  MOVE18_FACE,
+  true,
+);
+const P2_FIRST_MOVES_BY_P1_FACE: readonly Uint8Array[] = buildAllowedMoveTable(
+  ALL_MOVES10_INDICES,
+  PHASE2_MOVE_FACE,
+  false,
+);
+const P2_MOVES_BY_LAST_FACE: readonly Uint8Array[] = buildAllowedMoveTable(
+  ALL_MOVES10_INDICES,
+  PHASE2_MOVE_FACE,
+  true,
+);
+
+// Reusable module-level search workspace (zero allocations inside search loops).
+const p1Path = new Uint8Array(MAX_SEARCH_DEPTH);
+const p2Path = new Uint8Array(MAX_SEARCH_DEPTH);
+const p1CPermStack = new Uint16Array(MAX_SEARCH_DEPTH);
+const p1U4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
+const p1D4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
+const p1M4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
+
+let p1ValidLen = 0;
+let curTargetD1 = 0;
+let curMinD2 = 0;
+let curMaxD2 = 0;
+let foundD1 = 0;
+let foundD2 = 0;
+
+let searchWork = 0;
+let searchWorkLimit = DEFAULT_VIEW0_WORK_LIMIT;
+let searchAborted = false;
+
+export function getSearchWork(): number {
+  return searchWork;
+}
+
+export function wasSearchAborted(): boolean {
+  return searchAborted;
+}
+
+export function formatMoves(moves: readonly number[]): string {
+  if (moves.length === 0) return '';
+  let out = MOVE_NAMES[moves[0]];
+  for (let i = 1; i < moves.length; i++) {
+    out += ' ' + MOVE_NAMES[moves[i]];
+  }
+  return out;
+}
+
+export function getPhase1LowerBound(twist: number, flip: number, udSlice: number): number {
+  let h = udSliceTwistPrun[udSlice * N_TWIST + twist];
+  const hf = udSliceFlipPrun[(udSlice << 11) | flip];
+  if (hf > h) h = hf;
+  if (twistFlipPrun !== null) {
+    const htf = twistFlipPrun[(twist << 11) | flip];
+    if (htf > h) h = htf;
+  }
+  return h;
+}
+
+export function getPhase2LowerBound(
+  cPerm: number,
+  ePerm: number,
+  mPerm: number,
+  cComb: number = cPermToCComb[cPerm],
+): number {
+  let h = mcPermPrun[cPerm * N_MPERM + mPerm];
+  const he = mePermPrun[ePerm * N_MPERM + mPerm];
+  if (he > h) h = he;
+  if (cCombEPermPrun !== null) {
+    const hce = cCombEPermPrun[cComb * N_EPERM + ePerm];
+    if (hce > h) h = hce;
+  }
+  return h;
+}
+
+function searchPhase2Dfs(
+  cPerm: number,
+  ePerm: number,
+  mPerm: number,
+  cComb: number,
+  rem: number,
+  ply: number,
+  lastFace: number,
+): boolean {
+  if (searchWork >= searchWorkLimit) {
+    searchAborted = true;
+    return false;
+  }
+  searchWork += WORK_P2_NODE;
+
+  const allowed = ply === 0 ? P2_FIRST_MOVES_BY_P1_FACE[lastFace] : P2_MOVES_BY_LAST_FACE[lastFace];
+  const mRow = mPerm * N_MOVES10;
+  const cRow = cPerm * N_MOVES10;
+  const eRow = ePerm * N_MOVES10;
+
+  if (rem === 1) {
+    for (let i = 0; i < allowed.length; i++) {
+      const j = allowed[i];
+      if (mPermMove10[mRow + j] !== 0) continue;
+      if (cPermMove10[cRow + j] !== 0) continue;
+      if (ePermMove10[eRow + j] !== 0) continue;
+      p2Path[ply] = j;
+      return true;
+    }
+    return false;
+  }
+
+  const nextRem = rem - 1;
+  const ccPrun = cCombEPermPrun;
+  const ccRow = ccPrun !== null ? cComb * N_MOVES10 : 0;
+
+  for (let i = 0; i < allowed.length; i++) {
+    const j = allowed[i];
+    const nm = mPermMove10[mRow + j];
+    const nc = cPermMove10[cRow + j];
+    const hmc = mcPermPrun[nc * N_MPERM + nm];
+    if (hmc > nextRem) continue;
+    const ne = ePermMove10[eRow + j];
+    const hme = mePermPrun[ne * N_MPERM + nm];
+    if (hme > nextRem) continue;
+    let ncc = 0;
+    if (ccPrun !== null) {
+      ncc = cCombMove10[ccRow + j];
+      if (ccPrun[ncc * N_EPERM + ne] > nextRem) continue;
+    }
+    // Already solved before exhausting remaining depth: skip non-minimal identity loops.
+    if (hmc === 0 && hme === 0) continue;
+
+    p2Path[ply] = j;
+    if (searchPhase2Dfs(nc, ne, nm, ncc, nextRem, ply + 1, PHASE2_MOVE_FACE[j])) {
+      return true;
+    }
+    if (searchAborted) return false;
+  }
+  return false;
+}
+
+function probeG1(p1LastFace: number): boolean {
+  if (searchWork + WORK_PROBE > searchWorkLimit) {
+    searchAborted = true;
+    return false;
+  }
+  searchWork += WORK_PROBE;
+
+  const d1 = curTargetD1;
+  for (let i = p1ValidLen; i < d1; i++) {
+    const mv = p1Path[i];
+    p1CPermStack[i + 1] = cPermMove18[p1CPermStack[i] * N_MOVES18 + mv];
+    p1U4eStack[i + 1] = edge4Move[p1U4eStack[i] * N_MOVES18 + mv];
+    p1D4eStack[i + 1] = edge4Move[p1D4eStack[i] * N_MOVES18 + mv];
+    p1M4eStack[i + 1] = edge4Move[p1M4eStack[i] * N_MOVES18 + mv];
+  }
+  p1ValidLen = d1;
+
+  const cPerm = p1CPermStack[d1];
+  const u4e = p1U4eStack[d1];
+  const d4e = p1D4eStack[d1];
+  const m4e = p1M4eStack[d1];
+
+  const cComb = cPermToCComb[cPerm];
+  const ePerm = mergeURtoDF[u4e * N_MPERM + (d4e % 24)];
+  const mPerm = m4e - 11856;
+
+  let h2 = mcPermPrun[cPerm * N_MPERM + mPerm];
+  const he = mePermPrun[ePerm * N_MPERM + mPerm];
+  if (he > h2) h2 = he;
+  if (cCombEPermPrun !== null) {
+    const hce = cCombEPermPrun[cComb * N_EPERM + ePerm];
+    if (hce > h2) h2 = hce;
+  }
+
+  if (h2 > curMaxD2) return false;
+  if (h2 === 0) {
+    if (curMinD2 === 0) {
+      foundD1 = d1;
+      foundD2 = 0;
+      return true;
+    }
+    return false;
+  }
+
+  const startD2 = h2 > curMinD2 ? h2 : curMinD2;
+  for (let d2 = startD2; d2 <= curMaxD2; d2++) {
+    if (searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, d2, 0, p1LastFace)) {
+      foundD1 = d1;
+      foundD2 = d2;
+      return true;
+    }
+    if (searchAborted) return false;
+  }
+  return false;
+}
+
+function searchPhase1Dfs(
+  twist: number,
+  flip: number,
+  udSlice: number,
+  rem: number,
+  ply: number,
+  lastFace: number,
+): boolean {
+  if (searchWork >= searchWorkLimit) {
+    searchAborted = true;
+    return false;
+  }
+  searchWork += WORK_P1_NODE;
+
+  const uRow = udSlice * N_MOVES18;
+  const tRow = twist * N_MOVES18;
+  const fRow = flip * N_MOVES18;
+
+  if (rem === 1) {
+    const allowed8 = P1_LAST8_BY_LAST_FACE[lastFace];
+    for (let i = 0; i < allowed8.length; i++) {
+      const mv = allowed8[i];
+      if (udSliceMove[uRow + mv] !== 0) continue;
+      if (twistMove[tRow + mv] !== 0) continue;
+      if (flipMove[fRow + mv] !== 0) continue;
+      p1Path[ply] = mv;
+      if (ply < p1ValidLen) p1ValidLen = ply;
+      if (probeG1(MOVE18_FACE[mv])) return true;
+      if (searchAborted) return false;
+    }
+    return false;
+  }
+
+  const nextRem = rem - 1;
+  const allowed = P1_MOVES_BY_LAST_FACE[lastFace];
+  const tfPrun = twistFlipPrun;
+
+  for (let i = 0; i < allowed.length; i++) {
+    const mv = allowed[i];
+    const nu = udSliceMove[uRow + mv];
+    const nt = twistMove[tRow + mv];
+    if (udSliceTwistPrun[nu * N_TWIST + nt] > nextRem) continue;
+    const nf = flipMove[fRow + mv];
+    if (udSliceFlipPrun[(nu << 11) | nf] > nextRem) continue;
+    if (tfPrun !== null && tfPrun[(nt << 11) | nf] > nextRem) continue;
+
+    p1Path[ply] = mv;
+    if (ply < p1ValidLen) p1ValidLen = ply;
+    if (searchPhase1Dfs(nt, nf, nu, nextRem, ply + 1, MOVE18_FACE[mv])) {
+      return true;
+    }
+    if (searchAborted) return false;
+  }
+  return false;
+}
+
+export function searchPhase2(
+  cPerm: number,
+  ePerm: number,
+  mPerm: number,
+  depth2: number,
+  p1LastFace: number = NO_FACE,
+  workLimit: number = DEFAULT_VIEW0_WORK_LIMIT,
+): number[] | null {
+  ensureMoveTables();
+  ensurePruningTables();
+
+  searchWork = 0;
+  searchWorkLimit = workLimit;
+  searchAborted = false;
+
+  const cComb = cPermToCComb[cPerm];
+  const h2 = getPhase2LowerBound(cPerm, ePerm, mPerm, cComb);
+  if (h2 > depth2) return null;
+  if (h2 === 0) {
+    return depth2 === 0 ? [] : null;
+  }
+  const lastFace = p1LastFace >= 0 && p1LastFace < 6 ? p1LastFace : NO_FACE;
+  if (!searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, depth2, 0, lastFace)) {
+    return null;
+  }
+  const moves = new Array<number>(depth2);
+  for (let i = 0; i < depth2; i++) {
+    moves[i] = PHASE2_MOVES[p2Path[i]];
+  }
+  return moves;
+}
+
+export function solveView0(
+  state: CubieState,
+  workLimit: number = DEFAULT_VIEW0_WORK_LIMIT,
+): number[] | null {
+  ensureMoveTables();
+  ensurePruningTables();
+
+  const initTwist = getTwist(state);
+  const initFlip = getFlip(state);
+  const initUdSlice = getUdSlice(state);
+  const initCPerm = getCPerm(state);
+  const initU4e = getU4e(state);
+  const initD4e = getD4e(state);
+  const initM4e = getM4e(state);
+
+  p1CPermStack[0] = initCPerm;
+  p1U4eStack[0] = initU4e;
+  p1D4eStack[0] = initD4e;
+  p1M4eStack[0] = initM4e;
+  p1ValidLen = 0;
+
+  searchWork = 0;
+  searchWorkLimit = workLimit;
+  searchAborted = false;
+  foundD1 = 0;
+  foundD2 = 0;
+
+  const initH1 = getPhase1LowerBound(initTwist, initFlip, initUdSlice);
+
+  for (let totalLen = initH1; totalLen <= MAX_TOTAL_LEN_VIEW0; totalLen++) {
+    const maxD1 = totalLen < MAX_PHASE1_DEPTH ? totalLen : MAX_PHASE1_DEPTH;
+    for (let depth1 = initH1; depth1 <= maxD1; depth1++) {
+      const depth2 = totalLen - depth1;
+      curTargetD1 = depth1;
+      curMinD2 = depth2;
+      curMaxD2 = depth2;
+      p1ValidLen = 0;
+
+      let solved = false;
+      if (depth1 === 0) {
+        solved = probeG1(NO_FACE);
+      } else {
+        solved = searchPhase1Dfs(initTwist, initFlip, initUdSlice, depth1, 0, NO_FACE);
+      }
+
+      if (solved) {
+        const total = foundD1 + foundD2;
+        const moves = new Array<number>(total);
+        for (let i = 0; i < foundD1; i++) {
+          moves[i] = p1Path[i];
+        }
+        for (let i = 0; i < foundD2; i++) {
+          moves[foundD1 + i] = PHASE2_MOVES[p2Path[i]];
+        }
+        return moves;
+      }
+
+      if (searchAborted) {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function solveCubie(state: CubieState): string {
+  const moves = solveView0(state);
+  if (moves === null) return '';
+  return formatMoves(moves);
 }
 
 export function runBatch(inputDir: string, outputDir: string): void {
