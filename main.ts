@@ -46,7 +46,7 @@ export const N_TWIST_FLIP = N_TWIST * N_FLIP;
 
 // Feature flags for later-stage pruning tables (Stage 1.5 / Stage 2).
 export const ENABLE_CCOMB_EPERM = true;
-export const ENABLE_TWIST_FLIP = false;
+export const ENABLE_TWIST_FLIP = true;
 
 // Corner slots (Kociemba order): 0:URF, 1:UFL, 2:ULB, 3:UBR, 4:DFR, 5:DLF, 6:DBL, 7:DRB
 // Each slot lists its 3 facelet indices in clockwise order starting from the U/D facelet.
@@ -1414,7 +1414,7 @@ export function getPhase1LowerBound(twist: number, flip: number, udSlice: number
   let h = udSliceTwistPrun[udSlice * N_TWIST + twist];
   const hf = udSliceFlipPrun[(udSlice << 11) | flip];
   if (hf > h) h = hf;
-  if (twistFlipPrun !== null) {
+  if (ENABLE_TWIST_FLIP && twistFlipPrun !== null) {
     const htf = twistFlipPrun[(twist << 11) | flip];
     if (htf > h) h = htf;
   }
@@ -1671,7 +1671,7 @@ function searchPhase1Dfs(
 
   const nextRem = rem - 1;
   const allowed = P1_MOVES_BY_LAST_FACE[lastFace];
-  const tfPrun = twistFlipPrun;
+  const tfPrun = ENABLE_TWIST_FLIP ? twistFlipPrun : null;
 
   for (let i = 0; i < allowed.length; i++) {
     const mv = allowed[i];
@@ -1752,7 +1752,7 @@ function searchPhase1AtDepth(
   const nextRem = depth1 - 1;
   if (udSliceTwistPrun[nu * N_TWIST + nt] > nextRem) return;
   if (udSliceFlipPrun[(nu << 11) | nf] > nextRem) return;
-  if (twistFlipPrun !== null && twistFlipPrun[(nt << 11) | nf] > nextRem) return;
+  if (ENABLE_TWIST_FLIP && twistFlipPrun !== null && twistFlipPrun[(nt << 11) | nf] > nextRem) return;
 
   p1Path[0] = fixedMove0;
   p1ValidLen = 0;
