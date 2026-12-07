@@ -45,7 +45,7 @@ export const N_CCOMB_EPERM = N_CCOMB * N_EPERM;
 export const N_TWIST_FLIP = N_TWIST * N_FLIP;
 
 // Feature flags for later-stage pruning tables (Stage 1.5 / Stage 2).
-export const ENABLE_CCOMB_EPERM = false;
+export const ENABLE_CCOMB_EPERM = true;
 export const ENABLE_TWIST_FLIP = false;
 
 // Corner slots (Kociemba order): 0:URF, 1:UFL, 2:ULB, 3:UBR, 4:DFR, 5:DLF, 6:DBL, 7:DRB
@@ -1430,7 +1430,7 @@ export function getPhase2LowerBound(
   let h = mcPermPrun[cPerm * N_MPERM + mPerm];
   const he = mePermPrun[ePerm * N_MPERM + mPerm];
   if (he > h) h = he;
-  if (cCombEPermPrun !== null) {
+  if (ENABLE_CCOMB_EPERM && cCombEPermPrun !== null) {
     const hce = cCombEPermPrun[cComb * N_EPERM + ePerm];
     if (hce > h) h = hce;
   }
@@ -1531,7 +1531,7 @@ function searchPhase2Dfs(
   }
 
   const nextRem = rem - 1;
-  const ccPrun = cCombEPermPrun;
+  const ccPrun = ENABLE_CCOMB_EPERM ? cCombEPermPrun : null;
   const ccRow = ccPrun !== null ? cComb * N_MOVES10 : 0;
 
   for (let i = 0; i < allowed.length; i++) {
@@ -1586,19 +1586,22 @@ function probeG1(p1LastFace: number): boolean {
   const d4e = p1D4eStack[d1];
   const m4e = p1M4eStack[d1];
 
-  const cComb = cPermToCComb[cPerm];
-  const ePerm = mergeURtoDF[u4e * N_MPERM + (d4e % 24)];
   const mPerm = m4e - 11856;
 
   let h2 = mcPermPrun[cPerm * N_MPERM + mPerm];
+  if (h2 > curMaxD2) return false;
+  const ePerm = mergeURtoDF[u4e * N_MPERM + (d4e % 24)];
   const he = mePermPrun[ePerm * N_MPERM + mPerm];
   if (he > h2) h2 = he;
-  if (cCombEPermPrun !== null) {
+  if (h2 > curMaxD2) return false;
+  let cComb = 0;
+  if (ENABLE_CCOMB_EPERM && cCombEPermPrun !== null) {
+    cComb = cPermToCComb[cPerm];
     const hce = cCombEPermPrun[cComb * N_EPERM + ePerm];
     if (hce > h2) h2 = hce;
+    if (h2 > curMaxD2) return false;
   }
 
-  if (h2 > curMaxD2) return false;
   if (h2 === 0) {
     recordSolution(curView, d1, 0);
     if (bestLen <= curStopLen) {
