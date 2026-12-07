@@ -261,6 +261,115 @@ export function isSolved(state: CubieState): boolean {
   return true;
 }
 
+// --- 6-view cubie transformations (R120 conjugation & state inversion) ---
+
+// 120-degree whole-cube rotation around the URF-DLB diagonal.
+// Face permutation (old -> new): U->R, R->F, F->U, D->L, L->B, B->D.
+export const R120_CUBIE: CubieState = makeCubie(
+  [0, 4, 5, 1, 3, 7, 6, 2],
+  [1, 2, 1, 2, 2, 1, 2, 1],
+  [1, 8, 5, 9, 3, 11, 7, 10, 0, 4, 6, 2],
+  [1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1],
+);
+
+export function invertCubie(src: CubieState, out: CubieState): void {
+  const sCp = src.cp;
+  const sCo = src.co;
+  const sEp = src.ep;
+  const sEo = src.eo;
+  for (let i = 0; i < 8; i++) {
+    const p = sCp[i];
+    tmpCp[p] = i;
+    const ori = sCo[i];
+    tmpCo[p] = ori === 0 ? 0 : 3 - ori;
+  }
+  for (let i = 0; i < 12; i++) {
+    const p = sEp[i];
+    tmpEp[p] = i;
+    tmpEo[p] = sEo[i];
+  }
+  out.cp.set(tmpCp);
+  out.co.set(tmpCo);
+  out.ep.set(tmpEp);
+  out.eo.set(tmpEo);
+}
+
+export const R120_INV_CUBIE: CubieState = createSolvedCubie();
+invertCubie(R120_CUBIE, R120_INV_CUBIE);
+
+const tmpConjCubie: CubieState = createSolvedCubie();
+
+// Conjugates a cubie state by R120: out = R120^-1 * src * R120 (left-to-right cubie product).
+// Maps move X to R120(X): U->R, R->F, F->U, D->L, L->B, B->D.
+export function conjugateR120(src: CubieState, out: CubieState): void {
+  multiplyCubie(R120_INV_CUBIE, src, tmpConjCubie);
+  multiplyCubie(tmpConjCubie, R120_CUBIE, out);
+}
+
+// Computes cubie state for view 0..5 (SPEC fixed order):
+// 0: S, 1: R120^-1*S*R120, 2: R120^-2*S*R120^2,
+// 3: S^-1, 4: R120^-1*S^-1*R120, 5: R120^-2*S^-1*R120^2.
+export function transformToView(src: CubieState, view: number, out: CubieState): void {
+  if (view === 0) {
+    copyCubie(src, out);
+  } else if (view === 1) {
+    conjugateR120(src, out);
+  } else if (view === 2) {
+    multiplyCubie(R120_CUBIE, src, tmpConjCubie);
+    multiplyCubie(tmpConjCubie, R120_INV_CUBIE, out);
+  } else if (view === 3) {
+    invertCubie(src, out);
+  } else if (view === 4) {
+    invertCubie(src, out);
+    conjugateR120(out, out);
+  } else if (view === 5) {
+    invertCubie(src, out);
+    multiplyCubie(R120_CUBIE, out, tmpConjCubie);
+    multiplyCubie(tmpConjCubie, R120_INV_CUBIE, out);
+  } else {
+    throw new Error('Invalid view index');
+  }
+}
+
+// Face restoration maps (new -> old):
+// R120^-1 (views 1, 4): U->F, R->U, F->R, D->B, L->D, B->L
+// R120^-2 (views 2, 5): U->R, R->F, F->U, D->L, L->B, B->D
+const RESTORE_FACE_BY_ROT: readonly Uint8Array[] = [
+  new Uint8Array([0, 1, 2, 3, 4, 5]),
+  new Uint8Array([2, 0, 1, 5, 3, 4]),
+  new Uint8Array([1, 2, 0, 4, 5, 3]),
+];
+
+// Flat move restoration lookup: VIEW_RESTORE_MOVE[view * 18 + move].
+// Views 3..5 also invert turn power (X <-> X', X2 unchanged); sequence reversal happens during restoration.
+export const VIEW_RESTORE_MOVE = new Uint8Array(6 * N_MOVES18);
+for (let view = 0; view < 6; view++) {
+  const faceMap = RESTORE_FACE_BY_ROT[view % 3];
+  const invertPower = view >= 3;
+  const base = view * N_MOVES18;
+  for (let mv = 0; mv < N_MOVES18; mv++) {
+    const face = (mv / 3) | 0;
+    const power = mv - face * 3;
+    const newPower = invertPower ? 2 - power : power;
+    VIEW_RESTORE_MOVE[base + mv] = faceMap[face] * 3 + newPower;
+  }
+}
+
+export function restoreViewMoves(rawMoves: readonly number[] | Uint8Array, view: number, len: number = rawMoves.length): number[] {
+  const out = new Array<number>(len);
+  const base = view * N_MOVES18;
+  if (view < 3) {
+    for (let i = 0; i < len; i++) {
+      out[i] = VIEW_RESTORE_MOVE[base + rawMoves[i]];
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      out[len - 1 - i] = VIEW_RESTORE_MOVE[base + rawMoves[i]];
+    }
+  }
+  return out;
+}
+
 function charCodeToFace(code: number): number {
   switch (code) {
     case 85: return 0; // 'U'
@@ -1131,17 +1240,30 @@ function ensurePruningTables(): void {
 ensureMoveTables();
 ensurePruningTables();
 
-// --- Phase 1 / Phase 2 IDA* search engine (single view; 6-view & 2-pass budget in next step) ---
+// --- Phase 1 / Phase 2 IDA* search engine (6 views, 2-pass search, work budget management) ---
 
 export const WORK_P1_NODE = 1;
 export const WORK_PROBE = 10;
 export const WORK_P2_NODE = 1;
 
-export const MAX_PHASE1_DEPTH = 12;
-export const MAX_TOTAL_LEN_VIEW0 = 24;
-export const DEFAULT_VIEW0_WORK_LIMIT = 500_000_000;
+export const TOTAL_WORK_BUDGET = 40_000_000;
+export const MAX_PER_CUBE = Math.floor(TOTAL_WORK_BUDGET * 0.18);
+export const MIN_RESERVE_PER_CUBE = 200_000;
+export const PASS1_BUDGET_TOTAL = 30_000;
+export const PASS1_BUDGET_PER_VIEW = Math.floor(PASS1_BUDGET_TOTAL / 6);
+export const PASS1_TARGET_LEN = 20;
+export const PASS1_MAX_D2 = 10;
+export const PASS2_UNFOUND_MAX_D2 = 12;
+export const EARLY_STOP_LEN = 14;
+export const EMERGENCY_MAX_D2 = 14;
+export const EMERGENCY_WORK_BUDGET = 100_000;
 
-const MAX_SEARCH_DEPTH = 32;
+export const MAX_PHASE1_DEPTH = 12;
+export const DEFAULT_PHASE2_WORK_LIMIT = 500_000_000;
+
+const N_VIEWS = 6;
+const MAX_SEARCH_DEPTH = 40;
+const INF_LEN = 255;
 const NO_FACE = 6;
 
 // Map 18-move index (0..17) and Phase 2 10-move index (0..9) to face index (0..5: U,R,F,D,L,B).
@@ -1158,6 +1280,10 @@ export const PHASE2_MOVE_FACE = new Uint8Array([0, 0, 0, 1, 2, 3, 3, 3, 4, 5]);
 // Eight moves outside G1 allowed as the final Phase 1 move when depth1 >= 1 (SPEC fixed order):
 // R, R', F, F', L, L', B, B'.
 export const PHASE1_LAST_MOVES = new Uint8Array([3, 5, 6, 8, 12, 14, 15, 17]);
+const IS_PHASE1_LAST_MOVE = new Uint8Array(N_MOVES18);
+for (let i = 0; i < PHASE1_LAST_MOVES.length; i++) {
+  IS_PHASE1_LAST_MOVE[PHASE1_LAST_MOVES[i]] = 1;
+}
 
 function isMoveAllowedAfter(nextFace: number, lastFace: number, checkOppositeOrder: boolean): boolean {
   if (lastFace === NO_FACE) return true;
@@ -1226,17 +1352,46 @@ const p1CPermStack = new Uint16Array(MAX_SEARCH_DEPTH);
 const p1U4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
 const p1D4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
 const p1M4eStack = new Uint16Array(MAX_SEARCH_DEPTH);
+const bestRawMoves = new Uint8Array(MAX_SEARCH_DEPTH);
+
+// Per-view initial coordinates for the 6 views (populated once per cube).
+const viewTwist = new Uint16Array(N_VIEWS);
+const viewFlip = new Uint16Array(N_VIEWS);
+const viewUdSlice = new Uint16Array(N_VIEWS);
+const viewCPerm = new Uint16Array(N_VIEWS);
+const viewU4e = new Uint16Array(N_VIEWS);
+const viewD4e = new Uint16Array(N_VIEWS);
+const viewM4e = new Uint16Array(N_VIEWS);
+const viewInitH1 = new Uint8Array(N_VIEWS);
+const viewCubieCur: CubieState = createSolvedCubie();
+const viewCubieInv: CubieState = createSolvedCubie();
 
 let p1ValidLen = 0;
+let curView = 0;
 let curTargetD1 = 0;
-let curMinD2 = 0;
 let curMaxD2 = 0;
-let foundD1 = 0;
-let foundD2 = 0;
+let curMaxD2Cap = 0;
+let curUnfoundMaxD2 = 0;
+let curStopLen = 0;
+
+let bestLen = INF_LEN;
+let bestView = 0;
 
 let searchWork = 0;
-let searchWorkLimit = DEFAULT_VIEW0_WORK_LIMIT;
+let searchWorkLimit = DEFAULT_PHASE2_WORK_LIMIT;
+let curPhaseWorkCap = DEFAULT_PHASE2_WORK_LIMIT;
+let curSoftBudget = DEFAULT_PHASE2_WORK_LIMIT;
 let searchAborted = false;
+let searchStopReached = false;
+
+export interface SolveResult {
+  moves: number[] | null;
+  usedWork: number;
+  view: number;
+  softBudget: number;
+  hardBudget: number;
+  usedEmergency: boolean;
+}
 
 export function getSearchWork(): number {
   return searchWork;
@@ -1280,6 +1435,67 @@ export function getPhase2LowerBound(
     if (hce > h) h = hce;
   }
   return h;
+}
+
+function storeViewCoords(view: number, state: CubieState): void {
+  const tw = getTwist(state);
+  const fl = getFlip(state);
+  const sl = getUdSlice(state);
+  viewTwist[view] = tw;
+  viewFlip[view] = fl;
+  viewUdSlice[view] = sl;
+  viewCPerm[view] = getCPerm(state);
+  viewU4e[view] = getU4e(state);
+  viewD4e[view] = getD4e(state);
+  viewM4e[view] = getM4e(state);
+  viewInitH1[view] = getPhase1LowerBound(tw, fl, sl);
+}
+
+function initAllViewCoords(state: CubieState): void {
+  // 0: S, 1: R120^-1*S*R120, 2: R120^-2*S*R120^2
+  storeViewCoords(0, state);
+  conjugateR120(state, viewCubieCur);
+  storeViewCoords(1, viewCubieCur);
+  conjugateR120(viewCubieCur, viewCubieCur);
+  storeViewCoords(2, viewCubieCur);
+
+  // 3: S^-1, 4: R120^-1*S^-1*R120, 5: R120^-2*S^-1*R120^2
+  invertCubie(state, viewCubieInv);
+  storeViewCoords(3, viewCubieInv);
+  conjugateR120(viewCubieInv, viewCubieCur);
+  storeViewCoords(4, viewCubieCur);
+  conjugateR120(viewCubieCur, viewCubieCur);
+  storeViewCoords(5, viewCubieCur);
+}
+
+function updateCurMaxD2(): void {
+  if (bestLen < INF_LEN) {
+    const byBest = bestLen - 1 - curTargetD1;
+    curMaxD2 = byBest < curMaxD2Cap ? byBest : curMaxD2Cap;
+  } else {
+    curMaxD2 = curUnfoundMaxD2;
+  }
+}
+
+function recordSolution(view: number, d1: number, d2: number): void {
+  const total = d1 + d2;
+  if (total >= bestLen) return;
+  const wasUnfound = bestLen >= INF_LEN;
+  bestLen = total;
+  bestView = view;
+  for (let i = 0; i < d1; i++) {
+    bestRawMoves[i] = p1Path[i];
+  }
+  for (let i = 0; i < d2; i++) {
+    bestRawMoves[d1 + i] = PHASE2_MOVES[p2Path[i]];
+  }
+  if (wasUnfound) {
+    const nextCap = curPhaseWorkCap < curSoftBudget ? curPhaseWorkCap : curSoftBudget;
+    if (nextCap < searchWorkLimit) {
+      searchWorkLimit = nextCap;
+    }
+  }
+  updateCurMaxD2();
 }
 
 function searchPhase2Dfs(
@@ -1344,10 +1560,14 @@ function searchPhase2Dfs(
   return false;
 }
 
+// Probes a G1 state reached at depth1, updating bestLen if a shorter solution is found.
+// Returns true iff the enclosing Phase 1 DFS for this depth1 must unwind immediately
+// (work limit reached, target stop length reached, or no further improvement possible at curTargetD1).
 function probeG1(p1LastFace: number): boolean {
+  if (curMaxD2 < 0) return true;
   if (searchWork + WORK_PROBE > searchWorkLimit) {
     searchAborted = true;
-    return false;
+    return true;
   }
   searchWork += WORK_PROBE;
 
@@ -1380,26 +1600,40 @@ function probeG1(p1LastFace: number): boolean {
 
   if (h2 > curMaxD2) return false;
   if (h2 === 0) {
-    if (curMinD2 === 0) {
-      foundD1 = d1;
-      foundD2 = 0;
-      return true;
+    recordSolution(curView, d1, 0);
+    if (bestLen <= curStopLen) {
+      searchStopReached = true;
+    } else if (searchWork >= searchWorkLimit) {
+      searchAborted = true;
     }
-    return false;
+    // bestLen <= d1 now, so curMaxD2 < 0 and no further path at d1 can beat bestLen.
+    return true;
   }
 
-  const startD2 = h2 > curMinD2 ? h2 : curMinD2;
-  for (let d2 = startD2; d2 <= curMaxD2; d2++) {
+  for (let d2 = h2; d2 <= curMaxD2; d2++) {
     if (searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, d2, 0, p1LastFace)) {
-      foundD1 = d1;
-      foundD2 = d2;
-      return true;
+      recordSolution(curView, d1, d2);
+      if (bestLen <= curStopLen) {
+        searchStopReached = true;
+        return true;
+      }
+      if (searchWork >= searchWorkLimit) {
+        searchAborted = true;
+        return true;
+      }
+      if (curMaxD2 < 0) {
+        return true;
+      }
+      // Found shortest Phase 2 for this G1 state; continue enumerating remaining Phase 1 paths.
+      return false;
     }
-    if (searchAborted) return false;
+    if (searchAborted) return true;
   }
   return false;
 }
 
+// Enumerates Phase 1 paths at curTargetD1, calling probeG1 on each G1 hit.
+// Returns true iff DFS must unwind immediately (budget abort, stop target reached, or curMaxD2 < 0).
 function searchPhase1Dfs(
   twist: number,
   flip: number,
@@ -1410,7 +1644,7 @@ function searchPhase1Dfs(
 ): boolean {
   if (searchWork >= searchWorkLimit) {
     searchAborted = true;
-    return false;
+    return true;
   }
   searchWork += WORK_P1_NODE;
 
@@ -1428,7 +1662,6 @@ function searchPhase1Dfs(
       p1Path[ply] = mv;
       if (ply < p1ValidLen) p1ValidLen = ply;
       if (probeG1(MOVE18_FACE[mv])) return true;
-      if (searchAborted) return false;
     }
     return false;
   }
@@ -1451,9 +1684,76 @@ function searchPhase1Dfs(
     if (searchPhase1Dfs(nt, nf, nu, nextRem, ply + 1, MOVE18_FACE[mv])) {
       return true;
     }
-    if (searchAborted) return false;
   }
   return false;
+}
+
+// Runs Phase 1 enumeration + Phase 2 probing for a single (view, depth1), optionally restricted
+// to a fixed initial move fixedMove0 (0..17), or -1 for unrestricted.
+function searchPhase1AtDepth(
+  view: number,
+  depth1: number,
+  fixedMove0: number,
+  maxD2Cap: number,
+  unfoundMaxD2: number,
+  stopLen: number,
+): void {
+  if (depth1 < viewInitH1[view]) return;
+  curView = view;
+  curTargetD1 = depth1;
+  curMaxD2Cap = maxD2Cap;
+  curUnfoundMaxD2 = unfoundMaxD2;
+  curStopLen = stopLen;
+  updateCurMaxD2();
+  if (curMaxD2 < 0) return;
+
+  if (searchWork >= searchWorkLimit) {
+    searchAborted = true;
+    return;
+  }
+
+  p1CPermStack[0] = viewCPerm[view];
+  p1U4eStack[0] = viewU4e[view];
+  p1D4eStack[0] = viewD4e[view];
+  p1M4eStack[0] = viewM4e[view];
+  p1ValidLen = 0;
+
+  if (depth1 === 0) {
+    probeG1(NO_FACE);
+    return;
+  }
+
+  const twist = viewTwist[view];
+  const flip = viewFlip[view];
+  const udSlice = viewUdSlice[view];
+
+  if (fixedMove0 < 0) {
+    searchPhase1Dfs(twist, flip, udSlice, depth1, 0, NO_FACE);
+    return;
+  }
+
+  // Restricted initial move (used by Pass 2 round-robin at depth1 >= 8).
+  const nu = udSliceMove[udSlice * N_MOVES18 + fixedMove0];
+  const nt = twistMove[twist * N_MOVES18 + fixedMove0];
+  const nf = flipMove[flip * N_MOVES18 + fixedMove0];
+
+  if (depth1 === 1) {
+    if (IS_PHASE1_LAST_MOVE[fixedMove0] === 0) return;
+    if (nu !== 0 || nt !== 0 || nf !== 0) return;
+    p1Path[0] = fixedMove0;
+    p1ValidLen = 0;
+    probeG1(MOVE18_FACE[fixedMove0]);
+    return;
+  }
+
+  const nextRem = depth1 - 1;
+  if (udSliceTwistPrun[nu * N_TWIST + nt] > nextRem) return;
+  if (udSliceFlipPrun[(nu << 11) | nf] > nextRem) return;
+  if (twistFlipPrun !== null && twistFlipPrun[(nt << 11) | nf] > nextRem) return;
+
+  p1Path[0] = fixedMove0;
+  p1ValidLen = 0;
+  searchPhase1Dfs(nt, nf, nu, nextRem, 1, MOVE18_FACE[fixedMove0]);
 }
 
 export function searchPhase2(
@@ -1462,7 +1762,7 @@ export function searchPhase2(
   mPerm: number,
   depth2: number,
   p1LastFace: number = NO_FACE,
-  workLimit: number = DEFAULT_VIEW0_WORK_LIMIT,
+  workLimit: number = DEFAULT_PHASE2_WORK_LIMIT,
 ): number[] | null {
   ensureMoveTables();
   ensurePruningTables();
@@ -1488,84 +1788,203 @@ export function searchPhase2(
   return moves;
 }
 
-export function solveView0(
+export function computeCubeBudgets(
+  remainingWork: number,
+  remainingCubes: number,
+): { softBudget: number; hardBudget: number } {
+  const rem = remainingCubes >= 1 ? remainingCubes : 1;
+  const avail = remainingWork > 0 ? remainingWork : 0;
+  const perCube = Math.floor(avail / rem);
+  const softBudget = perCube < MAX_PER_CUBE ? perCube : MAX_PER_CUBE;
+  const reserved = avail - MIN_RESERVE_PER_CUBE * (rem - 1);
+  const twiceSoft = softBudget * 2;
+  const rawHard = twiceSoft < reserved ? twiceSoft : reserved;
+  const hardBudget = rawHard > softBudget ? rawHard : softBudget;
+  return { softBudget, hardBudget };
+}
+
+// Single-view light solver (Pass 1 style on the given state as-is, stopping on first solution).
+export function solveSingleView(
   state: CubieState,
-  workLimit: number = DEFAULT_VIEW0_WORK_LIMIT,
+  workLimit: number = PASS1_BUDGET_TOTAL,
+  maxD2: number = PASS1_MAX_D2,
 ): number[] | null {
   ensureMoveTables();
   ensurePruningTables();
 
-  const initTwist = getTwist(state);
-  const initFlip = getFlip(state);
-  const initUdSlice = getUdSlice(state);
-  const initCPerm = getCPerm(state);
-  const initU4e = getU4e(state);
-  const initD4e = getD4e(state);
-  const initM4e = getM4e(state);
+  searchWork = 0;
+  searchAborted = false;
+  searchStopReached = false;
+  bestLen = INF_LEN;
+  bestView = 0;
 
-  p1CPermStack[0] = initCPerm;
-  p1U4eStack[0] = initU4e;
-  p1D4eStack[0] = initD4e;
-  p1M4eStack[0] = initM4e;
-  p1ValidLen = 0;
+  if (isSolved(state)) {
+    return [];
+  }
+
+  storeViewCoords(0, state);
+  curPhaseWorkCap = workLimit;
+  curSoftBudget = workLimit;
+  searchWorkLimit = workLimit;
+
+  const startD1 = viewInitH1[0];
+  for (let depth1 = startD1; depth1 <= MAX_PHASE1_DEPTH; depth1++) {
+    searchPhase1AtDepth(0, depth1, -1, maxD2, maxD2, INF_LEN - 1);
+    if (searchStopReached || searchAborted) break;
+  }
+
+  if (bestLen >= INF_LEN) return null;
+  const moves = new Array<number>(bestLen);
+  for (let i = 0; i < bestLen; i++) {
+    moves[i] = bestRawMoves[i];
+  }
+  return moves;
+}
+
+// SPEC 6-view, 2-pass IDA* driver with deterministic work budget management and emergency fallback.
+export function solveCube(
+  state: CubieState,
+  cubeIndex: number = 0,
+  remainingCubes: number = 1,
+  remainingWork: number = TOTAL_WORK_BUDGET,
+): SolveResult {
+  ensureMoveTables();
+  ensurePruningTables();
+
+  void cubeIndex;
+  const { softBudget, hardBudget } = computeCubeBudgets(remainingWork, remainingCubes);
 
   searchWork = 0;
-  searchWorkLimit = workLimit;
   searchAborted = false;
-  foundD1 = 0;
-  foundD2 = 0;
+  searchStopReached = false;
+  bestLen = INF_LEN;
+  bestView = 0;
 
-  const initH1 = getPhase1LowerBound(initTwist, initFlip, initUdSlice);
+  if (isSolved(state)) {
+    return {
+      moves: [],
+      usedWork: 0,
+      view: 0,
+      softBudget,
+      hardBudget,
+      usedEmergency: false,
+    };
+  }
 
-  for (let totalLen = initH1; totalLen <= MAX_TOTAL_LEN_VIEW0; totalLen++) {
-    const maxD1 = totalLen < MAX_PHASE1_DEPTH ? totalLen : MAX_PHASE1_DEPTH;
-    for (let depth1 = initH1; depth1 <= maxD1; depth1++) {
-      const depth2 = totalLen - depth1;
-      curTargetD1 = depth1;
-      curMinD2 = depth2;
-      curMaxD2 = depth2;
-      p1ValidLen = 0;
+  initAllViewCoords(state);
+  curSoftBudget = softBudget;
 
-      let solved = false;
-      if (depth1 === 0) {
-        solved = probeG1(NO_FACE);
-      } else {
-        solved = searchPhase1Dfs(initTwist, initFlip, initUdSlice, depth1, 0, NO_FACE);
-      }
+  // --- Pass 1: Initial solution acquisition (views 0..5, up to 5,000 work each, maxDep2 <= 10) ---
+  for (let view = 0; view < N_VIEWS; view++) {
+    if (bestLen <= PASS1_TARGET_LEN) break;
+    const cubeBudget = bestLen < INF_LEN ? softBudget : hardBudget;
+    if (searchWork >= cubeBudget) break;
 
-      if (solved) {
-        const total = foundD1 + foundD2;
-        const moves = new Array<number>(total);
-        for (let i = 0; i < foundD1; i++) {
-          moves[i] = p1Path[i];
+    curPhaseWorkCap = searchWork + PASS1_BUDGET_PER_VIEW;
+    searchWorkLimit = curPhaseWorkCap < cubeBudget ? curPhaseWorkCap : cubeBudget;
+    searchAborted = false;
+    searchStopReached = false;
+
+    const startD1 = viewInitH1[view];
+    for (let depth1 = startD1; depth1 <= MAX_PHASE1_DEPTH; depth1++) {
+      if (bestLen < INF_LEN && bestLen - 1 - depth1 < 0) break;
+      searchPhase1AtDepth(view, depth1, -1, PASS1_MAX_D2, PASS1_MAX_D2, PASS1_TARGET_LEN);
+      if (searchStopReached || searchAborted) break;
+    }
+  }
+
+  // --- Pass 2: Main iterative shortening across all 6 views ---
+  if (bestLen > EARLY_STOP_LEN) {
+    const cubeBudget = bestLen < INF_LEN ? softBudget : hardBudget;
+    if (searchWork < cubeBudget) {
+      curPhaseWorkCap = hardBudget;
+      searchWorkLimit = cubeBudget;
+      searchAborted = false;
+      searchStopReached = false;
+
+      for (let depth1 = 0; depth1 < bestLen && depth1 < MAX_SEARCH_DEPTH; depth1++) {
+        if (bestLen < INF_LEN && bestLen - 1 - depth1 < 0) break;
+
+        if (depth1 <= 7) {
+          for (let view = 0; view < N_VIEWS; view++) {
+            if (depth1 >= bestLen) break;
+            searchPhase1AtDepth(view, depth1, -1, MAX_SEARCH_DEPTH, PASS2_UNFOUND_MAX_D2, EARLY_STOP_LEN);
+            if (searchStopReached || searchAborted) break;
+          }
+        } else {
+          for (let move0 = 0; move0 < N_MOVES18; move0++) {
+            for (let view = 0; view < N_VIEWS; view++) {
+              if (depth1 >= bestLen) break;
+              searchPhase1AtDepth(view, depth1, move0, MAX_SEARCH_DEPTH, PASS2_UNFOUND_MAX_D2, EARLY_STOP_LEN);
+              if (searchStopReached || searchAborted) break;
+            }
+            if (searchStopReached || searchAborted || depth1 >= bestLen) break;
+          }
         }
-        for (let i = 0; i < foundD2; i++) {
-          moves[foundD1 + i] = PHASE2_MOVES[p2Path[i]];
-        }
-        return moves;
-      }
 
-      if (searchAborted) {
-        return null;
+        if (searchStopReached || searchAborted) break;
       }
     }
   }
 
-  return null;
+  // --- Emergency safety net: only if no solution found even after hardBudget ---
+  // View 0, up to maxDep2=14, max 100,000 additional work.
+  // Escalates maxDep2 progressively (11 -> 12 -> 14) within the 100,000 work cap so a single
+  // deep Phase 2 probe cannot starve easier G1 hits.
+  let usedEmergency = false;
+  if (bestLen >= INF_LEN) {
+    usedEmergency = true;
+    const emergencyStartWork = searchWork;
+    const emergencyTotalLimit = emergencyStartWork + EMERGENCY_WORK_BUDGET;
+    const startD1 = viewInitH1[0];
+    for (let stage = 0; stage < 3 && bestLen >= INF_LEN; stage++) {
+      const stageD2 = stage === 0 ? 11 : stage === 1 ? 12 : EMERGENCY_MAX_D2;
+      const stageCap =
+        stage === 0
+          ? emergencyStartWork + 35_000
+          : stage === 1
+            ? emergencyStartWork + 70_000
+            : emergencyTotalLimit;
+      if (searchWork >= stageCap) continue;
+      curPhaseWorkCap = stageCap;
+      curSoftBudget = stageCap;
+      searchWorkLimit = stageCap;
+      searchAborted = false;
+      searchStopReached = false;
+
+      for (let depth1 = startD1; depth1 <= MAX_PHASE1_DEPTH; depth1++) {
+        searchPhase1AtDepth(0, depth1, -1, stageD2, stageD2, INF_LEN - 1);
+        if (searchStopReached || searchAborted) break;
+      }
+    }
+  }
+
+  const moves = bestLen < INF_LEN ? restoreViewMoves(bestRawMoves, bestView, bestLen) : null;
+  return {
+    moves,
+    usedWork: searchWork,
+    view: bestLen < INF_LEN ? bestView : -1,
+    softBudget,
+    hardBudget,
+    usedEmergency,
+  };
 }
 
 export function solveCubie(state: CubieState): string {
-  const moves = solveView0(state);
-  if (moves === null) return '';
-  return formatMoves(moves);
+  const res = solveCube(state);
+  if (res.moves === null) return '';
+  return formatMoves(res.moves);
 }
 
 export function runBatch(inputDir: string, outputDir: string): void {
   ensureMoveTables();
   ensurePruningTables();
   const entries = readdirSync(inputDir).sort();
-  for (let i = 0; i < entries.length; i++) {
+  const totalEntries = entries.length;
+  let remainingWork = TOTAL_WORK_BUDGET;
+  for (let i = 0; i < totalEntries; i++) {
     const id = entries[i];
+    const rem = totalEntries - i;
     const outSubDir = join(outputDir, id);
     mkdirSync(outSubDir, { recursive: true });
     let solution = '';
@@ -1573,7 +1992,11 @@ export function runBatch(inputDir: string, outputDir: string): void {
       const raw = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
       const cubie = parseFacelets(raw);
       if (cubie !== null && !isSolved(cubie)) {
-        solution = solveCubie(cubie);
+        const res = solveCube(cubie, i, rem, remainingWork);
+        remainingWork -= res.usedWork;
+        if (res.moves !== null) {
+          solution = formatMoves(res.moves);
+        }
       }
     } catch {
       solution = '';
