@@ -1246,7 +1246,7 @@ export const WORK_P1_NODE = 1;
 export const WORK_PROBE = 10;
 export const WORK_P2_NODE = 1;
 
-export const TOTAL_WORK_BUDGET = 40_000_000;
+export const TOTAL_WORK_BUDGET = 48_000_000;
 export const MAX_PER_CUBE = Math.floor(TOTAL_WORK_BUDGET * 0.18);
 export const MIN_RESERVE_PER_CUBE = 200_000;
 export const PASS1_BUDGET_TOTAL = 30_000;
