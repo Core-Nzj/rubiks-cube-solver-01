@@ -2008,6 +2008,326 @@ export function runBatch(inputDir: string, outputDir: string): void {
   }
 }
 
+// --- V2 Step 1: D4h 16-symmetry module and FlipSlice symmetry class tables ---
+
+export const N_SYM = 16;
+export const N_FLIPSLICE_RAW = N_SLICE * N_FLIP;
+export const N_FLIPSLICE_CLASS = 64430;
+
+// D4h symmetry generators (preserving the U-D axis and G1):
+// - SYM_F2: 180-degree rotation around the F-B axis (U<->D, R<->L, F->F, B->B).
+// - SYM_U4: 90-degree clockwise rotation around the U-D axis (B->R->F->L->B; flips equatorial edges).
+// - SYM_LR: left-right mirror reflection (R<->L; mirrored corner orientations encoded as 3..5 in D3).
+export const SYM_F2: CubieState = makeCubie(
+  [5, 4, 7, 6, 1, 0, 3, 2],
+  [0, 0, 0, 0, 0, 0, 0, 0],
+  [6, 5, 4, 7, 2, 1, 0, 3, 9, 8, 11, 10],
+  [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+);
+
+export const SYM_U4: CubieState = makeCubie(
+  [3, 0, 1, 2, 7, 4, 5, 6],
+  [0, 0, 0, 0, 0, 0, 0, 0],
+  [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10],
+  [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+);
+
+export const SYM_LR: CubieState = makeCubie(
+  [1, 0, 3, 2, 5, 4, 7, 6],
+  [3, 3, 3, 3, 3, 3, 3, 3],
+  [2, 1, 0, 3, 6, 5, 4, 7, 9, 8, 11, 10],
+  [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+);
+
+// Dedicated module-level scratch buffers for symmetry cubie operations.
+const symTmpCp = new Uint8Array(8);
+const symTmpCo = new Uint8Array(8);
+const symTmpEp = new Uint8Array(12);
+const symTmpEo = new Uint8Array(12);
+const symConjTmpCubie: CubieState = createSolvedCubie();
+const symBaseCubie: CubieState = createSolvedCubie();
+const symWorkCubie: CubieState = createSolvedCubie();
+
+// Symmetry-aware cubie multiplication supporting mirrored corner orientations (co in 0..5 = D3):
+// - Unmirrored o in 0..2 represents sticker map phi_o(k) = (o + k) mod 3.
+// - Mirrored o = 3 + r (r in 0..2) represents sticker map phi_{3+r}(k) = (r - k) mod 3.
+// Left-to-right product a * b applies a then b (phi_out = phi_b o phi_a), matching multiplyCubie on 0..2.
+export function multiplySymCubie(a: CubieState, b: CubieState, out: CubieState): void {
+  const aCp = a.cp;
+  const aCo = a.co;
+  const bCp = b.cp;
+  const bCo = b.co;
+  for (let i = 0; i < 8; i++) {
+    const from = bCp[i];
+    symTmpCp[i] = aCp[from];
+    const oriA = aCo[from];
+    const oriB = bCo[i];
+    let ori: number;
+    if (oriA < 3 && oriB < 3) {
+      ori = oriA + oriB;
+      if (ori >= 3) ori -= 3;
+    } else if (oriA < 3) {
+      ori = oriB - oriA;
+      if (ori < 3) ori += 3;
+    } else if (oriB < 3) {
+      ori = oriA + oriB;
+      if (ori >= 6) ori -= 3;
+    } else {
+      ori = oriB - oriA;
+      if (ori < 0) ori += 3;
+    }
+    symTmpCo[i] = ori;
+  }
+  const aEp = a.ep;
+  const aEo = a.eo;
+  const bEp = b.ep;
+  const bEo = b.eo;
+  for (let i = 0; i < 12; i++) {
+    const from = bEp[i];
+    symTmpEp[i] = aEp[from];
+    symTmpEo[i] = (aEo[from] + bEo[i]) & 1;
+  }
+  out.cp.set(symTmpCp);
+  out.co.set(symTmpCo);
+  out.ep.set(symTmpEp);
+  out.eo.set(symTmpEo);
+}
+
+export function invertSymCubie(src: CubieState, out: CubieState): void {
+  const sCp = src.cp;
+  const sCo = src.co;
+  const sEp = src.ep;
+  const sEo = src.eo;
+  for (let i = 0; i < 8; i++) {
+    const p = sCp[i];
+    symTmpCp[p] = i;
+    const ori = sCo[i];
+    symTmpCo[p] = ori >= 3 ? ori : ori === 0 ? 0 : 3 - ori;
+  }
+  for (let i = 0; i < 12; i++) {
+    const p = sEp[i];
+    symTmpEp[p] = i;
+    symTmpEo[p] = sEo[i];
+  }
+  out.cp.set(symTmpCp);
+  out.co.set(symTmpCo);
+  out.ep.set(symTmpEp);
+  out.eo.set(symTmpEo);
+}
+
+function symCubieEquals(a: CubieState, b: CubieState): boolean {
+  for (let i = 0; i < 8; i++) {
+    if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
+  }
+  for (let i = 0; i < 12; i++) {
+    if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
+  }
+  return true;
+}
+
+// 16 D4h symmetry cubies in fixed order s = (f2 << 3) | (u4 << 1) | lr,
+// representing S_s = F2^f2 * U4^u4 * LR^lr.
+export const SYM_CUBIES: readonly CubieState[] = Array.from(
+  { length: N_SYM },
+  () => createSolvedCubie(),
+);
+
+export const symMult = new Uint8Array(N_SYM * N_SYM);
+export const symInv = new Uint8Array(N_SYM);
+export const moveConj = new Uint8Array(N_MOVES18 * N_SYM);
+export const twistConj = new Uint16Array(N_TWIST * N_SYM);
+export const udSliceConj = new Uint16Array(N_SLICE * N_SYM);
+// Equatorial edge flip mask induced by odd-U4 conjugation on a udSlice representative (eo = 0).
+export const udSliceFlipConj = new Uint16Array(N_SLICE * N_SYM);
+export const flipConj = new Uint16Array(N_FLIP * N_SYM);
+
+export const flipSliceRawToSym = new Int32Array(N_FLIPSLICE_RAW);
+export const symState = new Uint16Array(N_FLIPSLICE_CLASS);
+export const flipSliceClassToRaw = new Int32Array(N_FLIPSLICE_CLASS);
+export const flipSliceMove = new Int32Array(N_FLIPSLICE_CLASS * N_MOVES18);
+
+// Conjugation convention (uniform across all tables): Phi_s(C) = S_s * C * S_s^-1.
+export function conjugateSymCubie(src: CubieState, s: number, out: CubieState): void {
+  multiplySymCubie(SYM_CUBIES[s], src, symConjTmpCubie);
+  multiplySymCubie(symConjTmpCubie, SYM_CUBIES[symInv[s]], out);
+}
+
+// Conjugates raw FlipSlice coordinate raw = udSlice * 2048 + flip by Phi_s in O(1) via
+// intermediate tables: udSlice -> udSliceConj, flip -> flipConj ^ udSliceFlipConj.
+export function conjFlipSlice(raw: number, s: number): number {
+  const udSlice = raw >>> 11;
+  const flip = raw & 2047;
+  const uIdx = udSlice * N_SYM + s;
+  return (udSliceConj[uIdx] << 11) | (flipConj[flip * N_SYM + s] ^ udSliceFlipConj[uIdx]);
+}
+
+export function initSymBaseTables(): void {
+  // 1. Build all 16 symmetry cubies: S_s = F2^f2 * U4^u4 * LR^lr for s = (f2 << 3) | (u4 << 1) | lr
+  for (let f2 = 0; f2 < 2; f2++) {
+    for (let u4 = 0; u4 < 4; u4++) {
+      for (let lr = 0; lr < 2; lr++) {
+        const s = (f2 << 3) | (u4 << 1) | lr;
+        resetCubie(symWorkCubie);
+        if (f2 === 1) {
+          multiplySymCubie(symWorkCubie, SYM_F2, symWorkCubie);
+        }
+        for (let k = 0; k < u4; k++) {
+          multiplySymCubie(symWorkCubie, SYM_U4, symWorkCubie);
+        }
+        if (lr === 1) {
+          multiplySymCubie(symWorkCubie, SYM_LR, symWorkCubie);
+        }
+        copyCubie(symWorkCubie, SYM_CUBIES[s]);
+      }
+    }
+  }
+
+  // 2. Build symMult and symInv from cubie composition
+  symInv.fill(255);
+  for (let a = 0; a < N_SYM; a++) {
+    const row = a * N_SYM;
+    for (let b = 0; b < N_SYM; b++) {
+      multiplySymCubie(SYM_CUBIES[a], SYM_CUBIES[b], symWorkCubie);
+      let found = -1;
+      for (let c = 0; c < N_SYM; c++) {
+        if (symCubieEquals(symWorkCubie, SYM_CUBIES[c])) {
+          found = c;
+          break;
+        }
+      }
+      if (found < 0) {
+        throw new Error(`D4h group closure failed for (${a}, ${b})`);
+      }
+      symMult[row + b] = found;
+      if (found === 0) {
+        symInv[a] = b;
+      }
+    }
+    if (symInv[a] === 255) {
+      throw new Error(`Missing inverse for symmetry ${a}`);
+    }
+  }
+
+  // 3. Build moveConj: moveConj[m * 16 + s] = index of Phi_s(Move m) = S_s * Move_m * S_s^-1
+  for (let m = 0; m < N_MOVES18; m++) {
+    const row = m * N_SYM;
+    for (let s = 0; s < N_SYM; s++) {
+      conjugateSymCubie(ALL_MOVES[m], s, symWorkCubie);
+      let found = -1;
+      for (let m2 = 0; m2 < N_MOVES18; m2++) {
+        if (symCubieEquals(symWorkCubie, ALL_MOVES[m2])) {
+          found = m2;
+          break;
+        }
+      }
+      if (found < 0) {
+        throw new Error(`Move conjugation failed for move=${m}, sym=${s}`);
+      }
+      moveConj[row + s] = found;
+    }
+  }
+
+  // 4. Build twistConj: twistConj[t * 16 + s] = getTwist(Phi_s(rep(t)))
+  resetCubie(symBaseCubie);
+  for (let t = 0; t < N_TWIST; t++) {
+    setTwist(symBaseCubie, t);
+    const row = t * N_SYM;
+    for (let s = 0; s < N_SYM; s++) {
+      conjugateSymCubie(symBaseCubie, s, symWorkCubie);
+      twistConj[row + s] = getTwist(symWorkCubie);
+    }
+  }
+
+  // 5. Build udSliceConj and udSliceFlipConj from udSlice representatives (eo = 0)
+  resetCubie(symBaseCubie);
+  for (let u = 0; u < N_SLICE; u++) {
+    setUdSlice(symBaseCubie, u);
+    const row = u * N_SYM;
+    for (let s = 0; s < N_SYM; s++) {
+      conjugateSymCubie(symBaseCubie, s, symWorkCubie);
+      udSliceConj[row + s] = getUdSlice(symWorkCubie);
+      udSliceFlipConj[row + s] = getFlip(symWorkCubie);
+    }
+  }
+
+  // 6. Build flipConj from flip representatives (ep = identity)
+  resetCubie(symBaseCubie);
+  for (let f = 0; f < N_FLIP; f++) {
+    setFlip(symBaseCubie, f);
+    const row = f * N_SYM;
+    for (let s = 0; s < N_SYM; s++) {
+      conjugateSymCubie(symBaseCubie, s, symWorkCubie);
+      flipConj[row + s] = getFlip(symWorkCubie);
+    }
+  }
+}
+
+export function initFlipSliceClasses(): number {
+  flipSliceRawToSym.fill(-1);
+  symState.fill(0);
+  let cls = 0;
+  for (let raw = 0; raw < N_FLIPSLICE_RAW; raw++) {
+    if (flipSliceRawToSym[raw] !== -1) continue;
+    if (cls >= N_FLIPSLICE_CLASS) {
+      throw new Error(`FlipSlice symmetry class overflow at raw=${raw}`);
+    }
+    flipSliceClassToRaw[cls] = raw;
+    const uRow = (raw >>> 11) * N_SYM;
+    const fRow = (raw & 2047) * N_SYM;
+    const clsShifted = cls << 4;
+    let stateMask = 0;
+    for (let s = 0; s < N_SYM; s++) {
+      const sInv = symInv[s];
+      const uIdx = uRow + sInv;
+      const raw2 = (udSliceConj[uIdx] << 11) | (flipConj[fRow + sInv] ^ udSliceFlipConj[uIdx]);
+      if (flipSliceRawToSym[raw2] === -1) {
+        flipSliceRawToSym[raw2] = clsShifted | s;
+      }
+      if (raw2 === raw) {
+        stateMask |= 1 << s;
+      }
+    }
+    symState[cls] = stateMask;
+    cls++;
+  }
+  if (cls !== N_FLIPSLICE_CLASS) {
+    throw new Error(`Expected ${N_FLIPSLICE_CLASS} FlipSlice classes, got ${cls}`);
+  }
+  return cls;
+}
+
+export function initFlipSliceMove(): void {
+  ensureMoveTables();
+  for (let cls = 0; cls < N_FLIPSLICE_CLASS; cls++) {
+    const rep = flipSliceClassToRaw[cls];
+    const uRow = (rep >>> 11) * N_MOVES18;
+    const fRow = (rep & 2047) * N_MOVES18;
+    const outRow = cls * N_MOVES18;
+    for (let m = 0; m < N_MOVES18; m++) {
+      const nextRaw = (udSliceMove[uRow + m] << 11) | flipMove[fRow + m];
+      flipSliceMove[outRow + m] = flipSliceRawToSym[nextRaw];
+    }
+  }
+}
+
+let symTablesReady = false;
+
+export function initSymTables(): void {
+  ensureMoveTables();
+  initSymBaseTables();
+  initFlipSliceClasses();
+  initFlipSliceMove();
+  symTablesReady = true;
+}
+
+function ensureSymTables(): void {
+  if (!symTablesReady) {
+    initSymTables();
+  }
+}
+
+ensureSymTables();
+
 function isMainEntry(): boolean {
   const entryArg = process.argv[1];
   if (!entryArg) return false;
