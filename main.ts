@@ -2328,6 +2328,116 @@ function ensureSymTables(): void {
 
 ensureSymTables();
 
+// --- V2 Step 2: Phase 1 3-coordinate FlipSliceTwistPrun table (4-bit packed) ---
+
+export const P1_PRUN_CAP = 9;
+export const N_FLIPSLICE_TWIST = N_FLIPSLICE_CLASS * N_TWIST;
+export const N_FLIPSLICE_TWIST_BYTES = N_FLIPSLICE_TWIST / 2;
+export const P1_BFS_QUEUE_SIZE = 4_000_000;
+
+export const flipSliceTwistPrun = new Uint8Array(N_FLIPSLICE_TWIST_BYTES);
+export let lastP1PrunQueueCount = 0;
+
+export function getPrun4(idx: number): number {
+  return (flipSliceTwistPrun[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
+}
+
+export function setPrun4(idx: number, val: number): void {
+  const byteIdx = idx >>> 1;
+  const shift = (idx & 1) << 2;
+  flipSliceTwistPrun[byteIdx] =
+    (flipSliceTwistPrun[byteIdx] & ~(15 << shift)) | ((val & 15) << shift);
+}
+
+export function buildFlipSliceTwistPrun(cap: number = P1_PRUN_CAP): Uint8Array {
+  if (!Number.isInteger(cap) || cap < 1 || cap > 15) {
+    throw new Error(`Invalid P1 pruning cap: ${cap}`);
+  }
+  ensureMoveTables();
+  ensureSymTables();
+
+  const prun = flipSliceTwistPrun;
+  prun.fill((cap << 4) | cap);
+  setPrun4(0, 0);
+
+  const bfsQueue = ensurePruningQueue(P1_BFS_QUEUE_SIZE);
+  const queueCap = bfsQueue.length;
+  const fsMove = flipSliceMove;
+  const twMove = twistMove;
+  const twConj = twistConj;
+  const sState = symState;
+
+  try {
+    bfsQueue[0] = 0;
+    let head = 0;
+    let tail = 1;
+    const maxExpandDepth = cap - 2;
+
+    for (let depth = 0; depth <= maxExpandDepth; depth++) {
+      const levelEnd = tail;
+      const nextDepth = depth + 1;
+      const enqueueNext = nextDepth <= maxExpandDepth;
+
+      while (head < levelEnd) {
+        const cur = bfsQueue[head++];
+        const fs = (cur / N_TWIST) | 0;
+        const tw = cur - fs * N_TWIST;
+        const fsRow = fs * N_MOVES18;
+        const twRow = tw * N_MOVES18;
+
+        for (let m = 0; m < N_MOVES18; m++) {
+          const packed = fsMove[fsRow + m];
+          const nfs = packed >>> 4;
+          const ns = packed & 15;
+          const ntw = twConj[twMove[twRow + m] * N_SYM + ns];
+          const nIdx = nfs * N_TWIST + ntw;
+
+          const byteIdx = nIdx >>> 1;
+          const byteVal = prun[byteIdx];
+          const shift = (nIdx & 1) << 2;
+          if (((byteVal >>> shift) & 15) === cap) {
+            prun[byteIdx] = (byteVal & ~(15 << shift)) | (nextDepth << shift);
+            if (enqueueNext) {
+              if (tail >= queueCap) {
+                throw new Error(
+                  `FlipSliceTwistPrun BFS queue overflow at depth ${nextDepth} (cap=${cap})`,
+                );
+              }
+              bfsQueue[tail++] = nIdx;
+            }
+            const mask = sState[nfs];
+            if (mask > 1) {
+              const nfsBase = nfs * N_TWIST;
+              const ntwRow = ntw * N_SYM;
+              let remMask = mask >>> 1;
+              let s = 1;
+              while (remMask !== 0) {
+                if ((remMask & 1) !== 0) {
+                  const eqIdx = nfsBase + twConj[ntwRow + s];
+                  const eqByteIdx = eqIdx >>> 1;
+                  const eqShift = (eqIdx & 1) << 2;
+                  prun[eqByteIdx] =
+                    (prun[eqByteIdx] & ~(15 << eqShift)) | (nextDepth << eqShift);
+                }
+                remMask >>>= 1;
+                s++;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    lastP1PrunQueueCount = tail;
+  } finally {
+    releasePruningQueue();
+  }
+
+  return prun;
+}
+
+buildFlipSliceTwistPrun(P1_PRUN_CAP);
+
 function isMainEntry(): boolean {
   const entryArg = process.argv[1];
   if (!entryArg) return false;
