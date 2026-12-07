@@ -19,6 +19,24 @@ export const MOVE_NAMES: readonly string[] = [
   'B', 'B2', "B'",
 ];
 
+// Phase 2 move order (SPEC fixed order): U, U2, U', R2, F2, D, D2, D', L2, B2
+export const PHASE2_MOVES = new Uint8Array([0, 1, 2, 4, 7, 9, 10, 11, 13, 16]);
+export const PHASE2_MOVE_NAMES: readonly string[] = [
+  'U', 'U2', "U'", 'R2', 'F2', 'D', 'D2', "D'", 'L2', 'B2',
+];
+
+export const N_TWIST = 2187;
+export const N_FLIP = 2048;
+export const N_SLICE = 495;
+export const N_CPERM = 40320;
+export const N_EPERM = 40320;
+export const N_MPERM = 24;
+export const N_CCOMB = 70;
+export const N_EDGE4 = 11880;
+export const N_U4E_G1 = 1680;
+export const N_MOVES18 = 18;
+export const N_MOVES10 = 10;
+
 // Corner slots (Kociemba order): 0:URF, 1:UFL, 2:ULB, 3:UBR, 4:DFR, 5:DLF, 6:DBL, 7:DRB
 // Each slot lists its 3 facelet indices in clockwise order starting from the U/D facelet.
 const CORNER_FACELETS = new Uint8Array([
@@ -190,13 +208,25 @@ export function applyBasicMove(state: CubieState, face: number): void {
   multiplyCubie(state, BASIC_MOVES[face], state);
 }
 
-export function applyMove(state: CubieState, move: number): void {
-  const face = (move / 3) | 0;
-  const turns = (move % 3) + 1;
-  const basic = BASIC_MOVES[face];
-  for (let t = 0; t < turns; t++) {
-    multiplyCubie(state, basic, state);
+function buildAllMoves(): readonly CubieState[] {
+  const moves: CubieState[] = new Array<CubieState>(N_MOVES18);
+  for (let face = 0; face < 6; face++) {
+    const m1 = cloneCubie(BASIC_MOVES[face]);
+    const m2 = createSolvedCubie();
+    multiplyCubie(m1, m1, m2);
+    const m3 = createSolvedCubie();
+    multiplyCubie(m2, m1, m3);
+    moves[face * 3] = m1;
+    moves[face * 3 + 1] = m2;
+    moves[face * 3 + 2] = m3;
   }
+  return moves;
+}
+
+export const ALL_MOVES: readonly CubieState[] = buildAllMoves();
+
+export function applyMove(state: CubieState, move: number): void {
+  multiplyCubie(state, ALL_MOVES[move], state);
 }
 
 export function applyMoves(state: CubieState, moves: readonly number[]): void {
@@ -364,12 +394,498 @@ export function toFacelets(state: CubieState): string {
   return out.join('');
 }
 
+// Binomial coefficients C(n, k) for n = 0..12, k = 0..4, flat index n * 5 + k (0 when n < k).
+const C_NK = new Uint16Array(13 * 5);
+for (let n = 0; n <= 12; n++) {
+  C_NK[n * 5] = 1;
+  for (let k = 1; k <= 4 && k <= n; k++) {
+    C_NK[n * 5 + k] = C_NK[(n - 1) * 5 + (k - 1)] + C_NK[(n - 1) * 5 + k];
+  }
+}
+
+// Reusable module-level scratch buffers for coordinate encode/decode and table generation.
+const tmpPos4 = new Uint8Array(4);
+const tmpVal4 = new Uint8Array(4);
+const permDigits = new Uint8Array(8);
+const permPool = new Uint8Array(8);
+const initBaseCubie: CubieState = createSolvedCubie();
+const initWorkCubie: CubieState = createSolvedCubie();
+
+function resetCubie(state: CubieState): void {
+  for (let i = 0; i < 8; i++) {
+    state.cp[i] = i;
+    state.co[i] = 0;
+  }
+  for (let i = 0; i < 12; i++) {
+    state.ep[i] = i;
+    state.eo[i] = 0;
+  }
+}
+
+function encodePerm(arr: Uint8Array, offset: number, n: number): number {
+  let rank = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const ai = arr[offset + i];
+    let smaller = 0;
+    for (let j = i + 1; j < n; j++) {
+      if (arr[offset + j] < ai) smaller++;
+    }
+    rank = (rank + smaller) * (n - 1 - i);
+  }
+  return rank;
+}
+
+function decodePerm(
+  rank: number,
+  n: number,
+  out: Uint8Array,
+  offset: number,
+  baseVal: number,
+): void {
+  let r = rank;
+  for (let i = n - 1; i >= 0; i--) {
+    const base = n - i;
+    const digit = r % base;
+    permDigits[i] = digit;
+    r = (r - digit) / base;
+  }
+  for (let i = 0; i < n; i++) permPool[i] = i;
+  let poolLen = n;
+  for (let i = 0; i < n; i++) {
+    const idx = permDigits[i];
+    out[offset + i] = baseVal + permPool[idx];
+    poolLen--;
+    for (let j = idx; j < poolLen; j++) {
+      permPool[j] = permPool[j + 1];
+    }
+  }
+}
+
+function decodeComb4(comb: number, n: number, outPos: Uint8Array): void {
+  let rem = comb;
+  let r = 4;
+  for (let p = n - 1; p >= 0 && r > 0; p--) {
+    const c = C_NK[p * 5 + r];
+    if (rem >= c) {
+      outPos[r - 1] = p;
+      rem -= c;
+      r--;
+    }
+  }
+}
+
+// --- Coordinate extraction & restoration ---
+
+export function getTwist(state: CubieState): number {
+  const co = state.co;
+  let twist = 0;
+  for (let i = 0; i < 7; i++) {
+    twist = twist * 3 + co[i];
+  }
+  return twist;
+}
+
+export function setTwist(state: CubieState, twist: number): void {
+  const co = state.co;
+  let parity = 0;
+  let t = twist;
+  for (let i = 6; i >= 0; i--) {
+    const o = t % 3;
+    co[i] = o;
+    parity += o;
+    t = (t - o) / 3;
+  }
+  co[7] = (3 - (parity % 3)) % 3;
+}
+
+export function getFlip(state: CubieState): number {
+  const eo = state.eo;
+  let flip = 0;
+  for (let i = 0; i < 11; i++) {
+    flip = (flip << 1) | eo[i];
+  }
+  return flip;
+}
+
+export function setFlip(state: CubieState, flip: number): void {
+  const eo = state.eo;
+  let parity = 0;
+  let f = flip;
+  for (let i = 10; i >= 0; i--) {
+    const o = f & 1;
+    eo[i] = o;
+    parity ^= o;
+    f >>= 1;
+  }
+  eo[11] = parity;
+}
+
+// udSlice in 0..494; 0 iff slice edges (8..11) occupy slots 8..11 (G1).
+export function getUdSlice(state: CubieState): number {
+  const ep = state.ep;
+  let comb = 0;
+  let k = 1;
+  for (let i = 0; i < 12; i++) {
+    if (ep[i] >= 8) {
+      comb += C_NK[i * 5 + k];
+      k++;
+    }
+  }
+  return 494 - comb;
+}
+
+export function setUdSlice(state: CubieState, udSlice: number): void {
+  const ep = state.ep;
+  decodeComb4(494 - udSlice, 12, tmpPos4);
+  let pIdx = 0;
+  let nonSlice = 0;
+  for (let i = 0; i < 12; i++) {
+    if (pIdx < 4 && i === tmpPos4[pIdx]) {
+      ep[i] = 8 + pIdx;
+      pIdx++;
+    } else {
+      ep[i] = nonSlice++;
+    }
+  }
+}
+
+export function getCPerm(state: CubieState): number {
+  return encodePerm(state.cp, 0, 8);
+}
+
+export function setCPerm(state: CubieState, cPerm: number): void {
+  decodePerm(cPerm, 8, state.cp, 0, 0);
+}
+
+function getEdge4FromEp(ep: Uint8Array, base: number): number {
+  const end = base + 4;
+  let comb = 0;
+  let k = 0;
+  for (let i = 0; i < 12; i++) {
+    const e = ep[i];
+    if (e >= base && e < end) {
+      tmpVal4[k] = e - base;
+      k++;
+      comb += C_NK[i * 5 + k];
+    }
+  }
+  const v0 = tmpVal4[0];
+  const v1 = tmpVal4[1];
+  const v2 = tmpVal4[2];
+  const v3 = tmpVal4[3];
+  const d0 = (v1 < v0 ? 1 : 0) + (v2 < v0 ? 1 : 0) + (v3 < v0 ? 1 : 0);
+  const d1 = (v2 < v1 ? 1 : 0) + (v3 < v1 ? 1 : 0);
+  const d2 = v3 < v2 ? 1 : 0;
+  const perm = (d0 * 3 + d1) * 2 + d2;
+  return comb * 24 + perm;
+}
+
+export function getU4e(state: CubieState): number {
+  return getEdge4FromEp(state.ep, 0);
+}
+
+export function getD4e(state: CubieState): number {
+  return getEdge4FromEp(state.ep, 4);
+}
+
+export function getM4e(state: CubieState): number {
+  return getEdge4FromEp(state.ep, 8);
+}
+
+export function setEdge4(state: CubieState, coord: number, base: number = 0): void {
+  const ep = state.ep;
+  const comb = (coord / 24) | 0;
+  const perm = coord - comb * 24;
+  decodeComb4(comb, 12, tmpPos4);
+  decodePerm(perm, 4, tmpVal4, 0, base);
+  let pIdx = 0;
+  let other = 0;
+  const end = base + 4;
+  for (let i = 0; i < 12; i++) {
+    if (pIdx < 4 && i === tmpPos4[pIdx]) {
+      ep[i] = tmpVal4[pIdx];
+      pIdx++;
+    } else {
+      if (other === base) other = end;
+      ep[i] = other++;
+    }
+  }
+}
+
+// Phase 2 coordinates (valid directly on G1 states).
+export function getEPerm(state: CubieState): number {
+  return encodePerm(state.ep, 0, 8);
+}
+
+export function setEPerm(state: CubieState, ePerm: number): void {
+  decodePerm(ePerm, 8, state.ep, 0, 0);
+  state.ep[8] = 8;
+  state.ep[9] = 9;
+  state.ep[10] = 10;
+  state.ep[11] = 11;
+}
+
+export function getMPerm(state: CubieState): number {
+  return encodePerm(state.ep, 8, 4);
+}
+
+export function setMPerm(state: CubieState, mPerm: number): void {
+  for (let i = 0; i < 8; i++) state.ep[i] = i;
+  decodePerm(mPerm, 4, state.ep, 8, 8);
+}
+
+export function getCComb(state: CubieState): number {
+  const cp = state.cp;
+  let comb = 0;
+  let k = 1;
+  for (let i = 0; i < 8; i++) {
+    if (cp[i] < 4) {
+      comb += C_NK[i * 5 + k];
+      k++;
+    }
+  }
+  return comb;
+}
+
+export function setCComb(state: CubieState, cComb: number): void {
+  const cp = state.cp;
+  decodeComb4(cComb, 8, tmpPos4);
+  let pIdx = 0;
+  let dCorner = 4;
+  for (let i = 0; i < 8; i++) {
+    if (pIdx < 4 && i === tmpPos4[pIdx]) {
+      cp[i] = pIdx;
+      pIdx++;
+    } else {
+      cp[i] = dCorner++;
+    }
+  }
+}
+
+// --- Move tables and conversion tables (dynamically generated at startup) ---
+
+export const twistMove = new Uint16Array(N_TWIST * N_MOVES18);
+export const flipMove = new Uint16Array(N_FLIP * N_MOVES18);
+export const udSliceMove = new Uint16Array(N_SLICE * N_MOVES18);
+export const cPermMove18 = new Uint16Array(N_CPERM * N_MOVES18);
+export const edge4Move = new Uint16Array(N_EDGE4 * N_MOVES18);
+
+export const cPermMove10 = new Uint16Array(N_CPERM * N_MOVES10);
+export const ePermMove10 = new Uint16Array(N_EPERM * N_MOVES10);
+export const mPermMove10 = new Uint8Array(N_MPERM * N_MOVES10);
+export const cCombMove10 = new Uint8Array(N_CCOMB * N_MOVES10);
+
+export const cPermToCComb = new Uint8Array(N_CPERM);
+export const mergeURtoDF = new Uint16Array(N_U4E_G1 * N_MPERM);
+
+let moveTablesReady = false;
+
+function multiplyCornerOri(a: CubieState, b: CubieState, out: CubieState): void {
+  const aCo = a.co;
+  const bCp = b.cp;
+  const bCo = b.co;
+  const outCo = out.co;
+  for (let i = 0; i < 8; i++) {
+    const ori = aCo[bCp[i]] + bCo[i];
+    outCo[i] = ori >= 3 ? ori - 3 : ori;
+  }
+}
+
+function multiplyEdgeOri(a: CubieState, b: CubieState, out: CubieState): void {
+  const aEo = a.eo;
+  const bEp = b.ep;
+  const bEo = b.eo;
+  const outEo = out.eo;
+  for (let i = 0; i < 12; i++) {
+    outEo[i] = (aEo[bEp[i]] + bEo[i]) & 1;
+  }
+}
+
+function multiplyCornerPerm(a: CubieState, b: CubieState, out: CubieState): void {
+  const aCp = a.cp;
+  const bCp = b.cp;
+  const outCp = out.cp;
+  for (let i = 0; i < 8; i++) {
+    outCp[i] = aCp[bCp[i]];
+  }
+}
+
+function multiplyEdgePerm(a: CubieState, b: CubieState, out: CubieState): void {
+  const aEp = a.ep;
+  const bEp = b.ep;
+  const outEp = out.ep;
+  for (let i = 0; i < 12; i++) {
+    outEp[i] = aEp[bEp[i]];
+  }
+}
+
+function fillQuarterTurnCompositions(table: Uint16Array, count: number): void {
+  for (let c = 0; c < count; c++) {
+    const row = c * N_MOVES18;
+    for (let f = 0; f < 6; f++) {
+      const m1 = f * 3;
+      const c1 = table[row + m1];
+      const c2 = table[c1 * N_MOVES18 + m1];
+      const c3 = table[c2 * N_MOVES18 + m1];
+      table[row + m1 + 1] = c2;
+      table[row + m1 + 2] = c3;
+    }
+  }
+}
+
+export function initMoveTables(): void {
+  // 1. twistMove
+  resetCubie(initBaseCubie);
+  for (let t = 0; t < N_TWIST; t++) {
+    setTwist(initBaseCubie, t);
+    const row = t * N_MOVES18;
+    for (let f = 0; f < 6; f++) {
+      multiplyCornerOri(initBaseCubie, BASIC_MOVES[f], initWorkCubie);
+      twistMove[row + f * 3] = getTwist(initWorkCubie);
+    }
+  }
+  fillQuarterTurnCompositions(twistMove, N_TWIST);
+
+  // 2. flipMove
+  resetCubie(initBaseCubie);
+  for (let f = 0; f < N_FLIP; f++) {
+    setFlip(initBaseCubie, f);
+    const row = f * N_MOVES18;
+    for (let face = 0; face < 6; face++) {
+      multiplyEdgeOri(initBaseCubie, BASIC_MOVES[face], initWorkCubie);
+      flipMove[row + face * 3] = getFlip(initWorkCubie);
+    }
+  }
+  fillQuarterTurnCompositions(flipMove, N_FLIP);
+
+  // 3. udSliceMove
+  resetCubie(initBaseCubie);
+  for (let s = 0; s < N_SLICE; s++) {
+    setUdSlice(initBaseCubie, s);
+    const row = s * N_MOVES18;
+    for (let face = 0; face < 6; face++) {
+      multiplyEdgePerm(initBaseCubie, BASIC_MOVES[face], initWorkCubie);
+      udSliceMove[row + face * 3] = getUdSlice(initWorkCubie);
+    }
+  }
+  fillQuarterTurnCompositions(udSliceMove, N_SLICE);
+
+  // 4. cPermMove18, cPermToCComb, and cPermMove10 (extracted from cPermMove18)
+  resetCubie(initBaseCubie);
+  for (let c = 0; c < N_CPERM; c++) {
+    setCPerm(initBaseCubie, c);
+    cPermToCComb[c] = getCComb(initBaseCubie);
+    const row18 = c * N_MOVES18;
+    for (let face = 0; face < 6; face++) {
+      multiplyCornerPerm(initBaseCubie, BASIC_MOVES[face], initWorkCubie);
+      cPermMove18[row18 + face * 3] = getCPerm(initWorkCubie);
+    }
+  }
+  fillQuarterTurnCompositions(cPermMove18, N_CPERM);
+  for (let c = 0; c < N_CPERM; c++) {
+    const row18 = c * N_MOVES18;
+    const row10 = c * N_MOVES10;
+    for (let j = 0; j < N_MOVES10; j++) {
+      cPermMove10[row10 + j] = cPermMove18[row18 + PHASE2_MOVES[j]];
+    }
+  }
+
+  // 5. edge4Move (shared across u4e, d4e, m4e)
+  resetCubie(initBaseCubie);
+  for (let coord = 0; coord < N_EDGE4; coord++) {
+    setEdge4(initBaseCubie, coord, 0);
+    const row = coord * N_MOVES18;
+    for (let face = 0; face < 6; face++) {
+      multiplyEdgePerm(initBaseCubie, BASIC_MOVES[face], initWorkCubie);
+      edge4Move[row + face * 3] = getU4e(initWorkCubie);
+    }
+  }
+  fillQuarterTurnCompositions(edge4Move, N_EDGE4);
+
+  // 6. ePermMove10 and mergeURtoDF (by enumerating all 40,320 G1 U/D edge permutations)
+  // In G1, u4e edges (0..3) lie within slots 0..7, so comb(pos) is automatically in 0..69
+  // and u = comb * 24 + perm lies directly in 0..1679.
+  // Phase 2 generators: 0:U, 3:R2, 4:F2, 5:D, 8:L2, 9:B2; then U2, U', D2, D' by composition.
+  const mU = ALL_MOVES[PHASE2_MOVES[0]];
+  const mR2 = ALL_MOVES[PHASE2_MOVES[3]];
+  const mF2 = ALL_MOVES[PHASE2_MOVES[4]];
+  const mD = ALL_MOVES[PHASE2_MOVES[5]];
+  const mL2 = ALL_MOVES[PHASE2_MOVES[8]];
+  const mB2 = ALL_MOVES[PHASE2_MOVES[9]];
+  resetCubie(initBaseCubie);
+  for (let e = 0; e < N_EPERM; e++) {
+    setEPerm(initBaseCubie, e);
+    const u = getU4e(initBaseCubie);
+    const d = getD4e(initBaseCubie);
+    mergeURtoDF[u * N_MPERM + (d % 24)] = e;
+    const row = e * N_MOVES10;
+    multiplyEdgePerm(initBaseCubie, mU, initWorkCubie);
+    ePermMove10[row] = getEPerm(initWorkCubie);
+    multiplyEdgePerm(initBaseCubie, mR2, initWorkCubie);
+    ePermMove10[row + 3] = getEPerm(initWorkCubie);
+    multiplyEdgePerm(initBaseCubie, mF2, initWorkCubie);
+    ePermMove10[row + 4] = getEPerm(initWorkCubie);
+    multiplyEdgePerm(initBaseCubie, mD, initWorkCubie);
+    ePermMove10[row + 5] = getEPerm(initWorkCubie);
+    multiplyEdgePerm(initBaseCubie, mL2, initWorkCubie);
+    ePermMove10[row + 8] = getEPerm(initWorkCubie);
+    multiplyEdgePerm(initBaseCubie, mB2, initWorkCubie);
+    ePermMove10[row + 9] = getEPerm(initWorkCubie);
+  }
+  for (let e = 0; e < N_EPERM; e++) {
+    const row = e * N_MOVES10;
+    const u1 = ePermMove10[row];
+    const u2 = ePermMove10[u1 * N_MOVES10];
+    const u3 = ePermMove10[u2 * N_MOVES10];
+    ePermMove10[row + 1] = u2;
+    ePermMove10[row + 2] = u3;
+    const d1 = ePermMove10[row + 5];
+    const d2 = ePermMove10[d1 * N_MOVES10 + 5];
+    const d3 = ePermMove10[d2 * N_MOVES10 + 5];
+    ePermMove10[row + 6] = d2;
+    ePermMove10[row + 7] = d3;
+  }
+
+  // 7. mPermMove10
+  resetCubie(initBaseCubie);
+  for (let m = 0; m < N_MPERM; m++) {
+    setMPerm(initBaseCubie, m);
+    const row = m * N_MOVES10;
+    for (let j = 0; j < N_MOVES10; j++) {
+      multiplyEdgePerm(initBaseCubie, ALL_MOVES[PHASE2_MOVES[j]], initWorkCubie);
+      mPermMove10[row + j] = getMPerm(initWorkCubie);
+    }
+  }
+
+  // 8. cCombMove10
+  resetCubie(initBaseCubie);
+  for (let cc = 0; cc < N_CCOMB; cc++) {
+    setCComb(initBaseCubie, cc);
+    const row = cc * N_MOVES10;
+    for (let j = 0; j < N_MOVES10; j++) {
+      multiplyCornerPerm(initBaseCubie, ALL_MOVES[PHASE2_MOVES[j]], initWorkCubie);
+      cCombMove10[row + j] = getCComb(initWorkCubie);
+    }
+  }
+
+  moveTablesReady = true;
+}
+
+function ensureMoveTables(): void {
+  if (!moveTablesReady) {
+    initMoveTables();
+  }
+}
+
+ensureMoveTables();
+
 function solveCubie(_state: CubieState): string {
-  // Scaffold step: search engine will be implemented in subsequent steps.
+  // Coordinates and move tables step: search engine will be implemented in subsequent steps.
   return '';
 }
 
 export function runBatch(inputDir: string, outputDir: string): void {
+  ensureMoveTables();
   const entries = readdirSync(inputDir).sort();
   for (let i = 0; i < entries.length; i++) {
     const id = entries[i];
