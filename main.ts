@@ -32,6 +32,7 @@ export const N_CPERM = 40320;
 export const N_EPERM = 40320;
 export const N_MPERM = 24;
 export const N_CCOMB = 70;
+export const N_ECOMB = 70;
 export const N_EDGE4 = 11880;
 export const N_U4E_G1 = 1680;
 export const N_MOVES18 = 18;
@@ -42,10 +43,12 @@ export const N_UDSLICE_FLIP = N_SLICE * N_FLIP;
 export const N_MC_PERM = N_CPERM * N_MPERM;
 export const N_ME_PERM = N_EPERM * N_MPERM;
 export const N_CCOMB_EPERM = N_CCOMB * N_EPERM;
+export const N_ECOMB_CPERM = N_ECOMB * N_CPERM;
 export const N_TWIST_FLIP = N_TWIST * N_FLIP;
 
-// Feature flags for later-stage pruning tables (Stage 1.5 / Stage 2).
+// Feature flags for later-stage pruning tables (Stage 1.5 / Stage 2 / V2 Phase 2).
 export const ENABLE_CCOMB_EPERM = true;
+export const ENABLE_ECOMB_CPERM = true;
 export const ENABLE_TWIST_FLIP = true;
 
 // Corner slots (Kociemba order): 0:URF, 1:UFL, 2:ULB, 3:UBR, 4:DFR, 5:DLF, 6:DBL, 7:DRB
@@ -782,6 +785,44 @@ export function setCComb(state: CubieState, cComb: number): void {
   }
 }
 
+export function getEComb(state: CubieState): number {
+  const ep = state.ep;
+  let comb = 0;
+  let k = 1;
+  for (let i = 0; i < 8; i++) {
+    if (ep[i] < 4) {
+      comb += C_NK[i * 5 + k];
+      k++;
+    }
+  }
+  return comb;
+}
+
+export function setEComb(state: CubieState, eComb: number): void {
+  const ep = state.ep;
+  decodeComb4(eComb, 8, tmpPos4);
+  let pIdx = 0;
+  let dEdge = 4;
+  for (let i = 0; i < 8; i++) {
+    if (pIdx < 4 && i === tmpPos4[pIdx]) {
+      ep[i] = pIdx;
+      pIdx++;
+    } else {
+      ep[i] = dEdge++;
+    }
+  }
+  ep[8] = 8;
+  ep[9] = 9;
+  ep[10] = 10;
+  ep[11] = 11;
+}
+
+// In G1, U-layer edges (0..3) lie within slots 0..7, so the colexicographic C_NK combination
+// rank from getU4e ((u4e / 24) | 0) in 0..69 is already identical to the 8-slot eComb rank.
+export function eCombFromU4eComb(u4eComb: number): number {
+  return u4eComb;
+}
+
 // --- Move tables and conversion tables (dynamically generated at startup) ---
 
 export const twistMove = new Uint16Array(N_TWIST * N_MOVES18);
@@ -794,6 +835,7 @@ export const cPermMove10 = new Uint16Array(N_CPERM * N_MOVES10);
 export const ePermMove10 = new Uint16Array(N_EPERM * N_MOVES10);
 export const mPermMove10 = new Uint8Array(N_MPERM * N_MOVES10);
 export const cCombMove10 = new Uint8Array(N_CCOMB * N_MOVES10);
+export const eCombMove10 = new Uint8Array(N_ECOMB * N_MOVES10);
 
 export const cPermToCComb = new Uint8Array(N_CPERM);
 export const mergeURtoDF = new Uint16Array(N_U4E_G1 * N_MPERM);
@@ -988,6 +1030,17 @@ export function initMoveTables(): void {
     }
   }
 
+  // 9. eCombMove10
+  resetCubie(initBaseCubie);
+  for (let ec = 0; ec < N_ECOMB; ec++) {
+    setEComb(initBaseCubie, ec);
+    const row = ec * N_MOVES10;
+    for (let j = 0; j < N_MOVES10; j++) {
+      multiplyEdgePerm(initBaseCubie, ALL_MOVES[PHASE2_MOVES[j]], initWorkCubie);
+      eCombMove10[row + j] = getEComb(initWorkCubie);
+    }
+  }
+
   moveTablesReady = true;
 }
 
@@ -1016,6 +1069,7 @@ export interface PruningTableSet {
   mcPerm: Uint8Array;
   mePerm: Uint8Array;
   cCombEPerm: Uint8Array | null;
+  eCombCPerm: Uint8Array | null;
 }
 
 // Stage 1 pruning tables (all Uint8Array, initialized to 255 before BFS).
@@ -1029,10 +1083,12 @@ export const udSliceFlipPrun = new Uint8Array(N_UDSLICE_FLIP);
 export const mcPermPrun = new Uint8Array(N_MC_PERM);
 export const mePermPrun = new Uint8Array(N_ME_PERM);
 
-// Stage 1.5 / Stage 2 optional pruning tables (allocated and built only when enabled via flags).
+// Stage 1.5 / Stage 2 / V2 optional pruning tables (allocated and built only when enabled via flags).
 // - cCombEPermPrun (Stage 1.5): cComb * 40320 + ePerm
+// - eCombCPermPrun (V2 P2):     eComb * 40320 + cPerm
 // - twistFlipPrun  (Stage 2):   twist * 2048 + flip
 export let cCombEPermPrun: Uint8Array | null = null;
+export let eCombCPermPrun: Uint8Array | null = null;
 export let twistFlipPrun: Uint8Array | null = null;
 
 export const pruningTables: PruningTableSet = {
@@ -1042,6 +1098,7 @@ export const pruningTables: PruningTableSet = {
   mcPerm: mcPermPrun,
   mePerm: mePermPrun,
   cCombEPerm: null,
+  eCombCPerm: null,
 };
 
 const udSliceTwistMoves: PairMoveTables = {
@@ -1068,6 +1125,11 @@ const cCombEPermMoves: PairMoveTables = {
   moveA: cCombMove10,
   moveB: ePermMove10,
   sizeB: N_EPERM,
+};
+const eCombCPermMoves: PairMoveTables = {
+  moveA: eCombMove10,
+  moveB: cPermMove10,
+  sizeB: N_CPERM,
 };
 const twistFlipMoves: PairMoveTables = {
   moveA: twistMove,
@@ -1188,6 +1250,7 @@ function getMaxEnabledPrunSize(): number {
   if (N_MC_PERM > maxSize) maxSize = N_MC_PERM;
   if (N_ME_PERM > maxSize) maxSize = N_ME_PERM;
   if (ENABLE_CCOMB_EPERM && N_CCOMB_EPERM > maxSize) maxSize = N_CCOMB_EPERM;
+  if (ENABLE_ECOMB_CPERM && N_ECOMB_CPERM > maxSize) maxSize = N_ECOMB_CPERM;
   if (ENABLE_TWIST_FLIP && N_TWIST_FLIP > maxSize) maxSize = N_TWIST_FLIP;
   return maxSize;
 }
@@ -1212,6 +1275,17 @@ export function initPruningTables(): void {
     } else {
       cCombEPermPrun = null;
       pruningTables.cCombEPerm = null;
+    }
+
+    if (ENABLE_ECOMB_CPERM) {
+      if (eCombCPermPrun === null) {
+        eCombCPermPrun = new Uint8Array(N_ECOMB_CPERM);
+      }
+      generatePruningTable(N_ECOMB_CPERM, eCombCPermMoves, N_MOVES10, eCombCPermPrun);
+      pruningTables.eCombCPerm = eCombCPermPrun;
+    } else {
+      eCombCPermPrun = null;
+      pruningTables.eCombCPerm = null;
     }
 
     if (ENABLE_TWIST_FLIP) {
@@ -1426,6 +1500,7 @@ export function getPhase2LowerBound(
   ePerm: number,
   mPerm: number,
   cComb: number = cPermToCComb[cPerm],
+  eComb: number = cPermToCComb[ePerm],
 ): number {
   let h = mcPermPrun[cPerm * N_MPERM + mPerm];
   const he = mePermPrun[ePerm * N_MPERM + mPerm];
@@ -1433,6 +1508,10 @@ export function getPhase2LowerBound(
   if (ENABLE_CCOMB_EPERM && cCombEPermPrun !== null) {
     const hce = cCombEPermPrun[cComb * N_EPERM + ePerm];
     if (hce > h) h = hce;
+  }
+  if (ENABLE_ECOMB_CPERM && eCombCPermPrun !== null) {
+    const hec = eCombCPermPrun[eComb * N_CPERM + cPerm];
+    if (hec > h) h = hec;
   }
   return h;
 }
@@ -1503,6 +1582,7 @@ function searchPhase2Dfs(
   ePerm: number,
   mPerm: number,
   cComb: number,
+  eComb: number,
   rem: number,
   ply: number,
   lastFace: number,
@@ -1533,6 +1613,8 @@ function searchPhase2Dfs(
   const nextRem = rem - 1;
   const ccPrun = ENABLE_CCOMB_EPERM ? cCombEPermPrun : null;
   const ccRow = ccPrun !== null ? cComb * N_MOVES10 : 0;
+  const ecPrun = ENABLE_ECOMB_CPERM ? eCombCPermPrun : null;
+  const ecRow = ecPrun !== null ? eComb * N_MOVES10 : 0;
 
   for (let i = 0; i < allowed.length; i++) {
     const j = allowed[i];
@@ -1548,11 +1630,16 @@ function searchPhase2Dfs(
       ncc = cCombMove10[ccRow + j];
       if (ccPrun[ncc * N_EPERM + ne] > nextRem) continue;
     }
+    let nec = 0;
+    if (ecPrun !== null) {
+      nec = eCombMove10[ecRow + j];
+      if (ecPrun[nec * N_CPERM + nc] > nextRem) continue;
+    }
     // Already solved before exhausting remaining depth: skip non-minimal identity loops.
     if (hmc === 0 && hme === 0) continue;
 
     p2Path[ply] = j;
-    if (searchPhase2Dfs(nc, ne, nm, ncc, nextRem, ply + 1, PHASE2_MOVE_FACE[j])) {
+    if (searchPhase2Dfs(nc, ne, nm, ncc, nec, nextRem, ply + 1, PHASE2_MOVE_FACE[j])) {
       return true;
     }
     if (searchAborted) return false;
@@ -1601,6 +1688,13 @@ function probeG1(p1LastFace: number): boolean {
     if (hce > h2) h2 = hce;
     if (h2 > curMaxD2) return false;
   }
+  let eComb = 0;
+  if (ENABLE_ECOMB_CPERM && eCombCPermPrun !== null) {
+    eComb = eCombFromU4eComb((u4e / 24) | 0);
+    const hec = eCombCPermPrun[eComb * N_CPERM + cPerm];
+    if (hec > h2) h2 = hec;
+    if (h2 > curMaxD2) return false;
+  }
 
   if (h2 === 0) {
     recordSolution(curView, d1, 0);
@@ -1614,7 +1708,7 @@ function probeG1(p1LastFace: number): boolean {
   }
 
   for (let d2 = h2; d2 <= curMaxD2; d2++) {
-    if (searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, d2, 0, p1LastFace)) {
+    if (searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, eComb, d2, 0, p1LastFace)) {
       recordSolution(curView, d1, d2);
       if (bestLen <= curStopLen) {
         searchStopReached = true;
@@ -1775,13 +1869,14 @@ export function searchPhase2(
   searchAborted = false;
 
   const cComb = cPermToCComb[cPerm];
-  const h2 = getPhase2LowerBound(cPerm, ePerm, mPerm, cComb);
+  const eComb = cPermToCComb[ePerm];
+  const h2 = getPhase2LowerBound(cPerm, ePerm, mPerm, cComb, eComb);
   if (h2 > depth2) return null;
   if (h2 === 0) {
     return depth2 === 0 ? [] : null;
   }
   const lastFace = p1LastFace >= 0 && p1LastFace < 6 ? p1LastFace : NO_FACE;
-  if (!searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, depth2, 0, lastFace)) {
+  if (!searchPhase2Dfs(cPerm, ePerm, mPerm, cComb, eComb, depth2, 0, lastFace)) {
     return null;
   }
   const moves = new Array<number>(depth2);
